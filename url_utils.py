@@ -14,7 +14,7 @@ from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode
 
 # Query parameters that uniquely identify a job posting on aggregator/ATS platforms.
 IDENTITY_QUERY_PARAMS = {
-    "jk", "jl", "id", "jobreferencecode", "jobid", "page", "job"
+    "jk", "jl", "id", "jobreferencecode", "jobid", "page", "job", "gh_jid"
 }
 
 

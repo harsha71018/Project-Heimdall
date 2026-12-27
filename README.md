@@ -1,18 +1,27 @@
-# 🛡️ Project Heimdall: Automated Multi-Platform Job Hunter & Application Tracker
+# 🛡️ Project Heimdall v1.5.0
 
 ![Python 3.10-3.13](https://img.shields.io/badge/Python-3.10%E2%80%933.13-blue?logo=python&logoColor=white)
 [![Tests](https://github.com/harsha71018/Project-Heimdall/actions/workflows/tests.yml/badge.svg)](https://github.com/harsha71018/Project-Heimdall/actions/workflows/tests.yml)
-![Platforms](https://img.shields.io/badge/Platforms-LinkedIn%20%7C%20Naukri%20%7C%20AI%20Gatekeeper-0A66C2)
+![Platforms](https://img.shields.io/badge/Platforms-LinkedIn%20%7C%20Naukri%20%7C%20Employer%20boards-0A66C2)
 
-> **Project Heimdall** acts as the all-seeing gatekeeper for your job hunt—scanning across LinkedIn, Naukri, and corporate ATS portals, enforcing a **Two-Tier Quality Funnel** (Tier-1 Deterministic Gating + Tier-2 OpenRouter AI Semantic Validation), and syncing verified 0–2 YOE leads into a bi-directional 3-tab Excel command center.
+Heimdall finds entry-level jobs and builds an Excel shortlist with links to the original postings. Track applications and notes across searches. The shared configuration targets four roles in Hyderabad, with a **24-hour LinkedIn window** and a **48-hour Naukri window**.
 
-An automated job aggregation, filtering, and application tracking engine. It automatically discovers, validates, and filters job postings across **major platforms** (**LinkedIn and Naukri**), enriches listings with extracted skills, eliminates senior and wide-range listings, automatically filters out closed/expired postings, evaluates genuine fresher suitability with AI, and builds a styled, interactive **Excel Application Dashboard** with native **"Apply Now"** buttons, persistent status/notes memory, and a full audit summary.
+**[What's new in v1.5.0](CHANGELOG.md#150---2026-12-27)** — Save private search profiles, include 14 optional employer boards, verify remote and fresher-friendly Naukri listings, and inspect a CSV showing why each posting was kept or rejected.
+
+After installing dependencies, check your version and preview the active settings offline.
+
+```bash
+python main.py --version
+python main.py --dry-run
+```
+
+On Windows, use `run.bat --version` or `run.bat --dry-run`. Neither command searches for jobs or updates your tracker.
 
 ---
 
 ## 📑 Table of Contents
 - [⚠️ Default Profile Notice](#-default-profile-notice-customization-first-steps)
-- [🌐 Supported Platforms & Zero-Cost Breakdown](#-supported-platforms--zero-cost-breakdown)
+- [🌐 Sources and API keys](#-sources-and-api-keys)
 - [How It Works](#-how-it-works)
 - [Quick Start Guide (Windows, macOS, Linux)](#-quick-start-guide-for-you-or-a-friend)
 - [How to Customize for Your Own Role & City](#-how-to-customize-for-your-own-role--city)
@@ -36,24 +45,23 @@ An automated job aggregation, filtering, and application tracking engine. It aut
 > * **Experience Level:** 0–2 Years of Experience (Entry-Level / Fresher)
 > * **Tracked Skills:** SQL, Power BI, Python, Excel, Tableau, DAX
 >
-> **Project Heimdall is 100% role-agnostic.** If you are a **Software Engineer, DevOps Specialist, ServiceNow Developer, or Product Manager**, you **do NOT need to write new scraping code**. You can customize the entire pipeline in under 60 seconds by editing `config.yaml` or passing CLI flags.
+> To use your own roles or skills, create a [private profile](#private-search-profiles) and keep `config.yaml` as the shared default.
 
 ---
 
-## 🌐 Supported Platforms & Zero-Cost Breakdown
+## 🌐 Sources and API keys
 
-Project Heimdall operates on a hybrid scraping architecture designed to be **100% free to run indefinitely**, with an optional high-octane API mode for deeper portal crawling:
+LinkedIn works without API keys. Add keys for Naukri search and optional AI filtering. Provider limits and model availability can change.
 
 | Platform | Engine | Cost & API Key Requirement | Included In |
 | :--- | :--- | :--- | :--- |
-| **LinkedIn** | `JobSpy` | **100% Free** — No account, no API key required | All Modes (`frugal`, `balanced`, `exhaustive`, `deep`) |
-| **Naukri.com** | `Firecrawl Search v2` | **Free Tier** (1,000 free credits/month; 8 credits/run in frugal mode with key, or 0 credits without key) | `frugal` (snippet search), `balanced`, `exhaustive`, `deep` |
-| **AI Gatekeeper (Tier-2)** | `OpenRouter` (`nvidia/nemotron-3-ultra-550b-a55b:free`) | **100% Free** — OpenRouter free models (`$0.00`); fails open if key omitted | All Modes (candidate validation) |
-| **Glassdoor / ZipRecruiter** | `JobSpy` | **100% Free** — Optional toggle via `search.platforms` in `config.yaml` | Optional |
+| **LinkedIn** | JobSpy | No API key required | All search modes except `--portals-only` |
+| **Direct employers** | Greenhouse, Lever, Ashby, SmartRecruiters | Public posting APIs, no Firecrawl credits | Optional via `--portals` or `--portals-only` |
+| **Naukri.com** | Firecrawl Search and Scrape v2 | Uses Firecrawl credits when configured | `frugal` (snippets), `balanced`, `exhaustive`, `deep` |
+| **AI filtering** | OpenRouter | Optional key. Uses the configured primary model and fallback. | All modes when enabled |
 
 > [!NOTE]
-> **Why Indeed Was Purged by Default:**
-> Indeed was removed from the active search configuration in India due to high syndicated ghost posting, placement agency aggregation, and poor response rates. Project Heimdall focuses on high-signal direct **LinkedIn** posts and verified corporate **Naukri** listings via Firecrawl.
+> Indeed is disabled in the shared configuration. The default JobSpy source is LinkedIn.
 
 > [!NOTE]
 > **Enterprise ATS Direct Links:** Direct application links (Workday, Greenhouse, Lever, Taleo, etc.) are recognized and validated when surfaced by JobSpy through aggregator listings; Firecrawl itself targets Naukri listings.
@@ -71,10 +79,12 @@ flowchart TD
     A["User launches run.bat / Task Scheduler"] --> B{"Choose Mode<br/>(Frugal / Balanced / Exhaustive / Deep)"}
     B --> C["Local JobSpy Engine<br/>(LinkedIn & Direct Corporate ATS Portals)"]
     B --> D["Firecrawl Search v2 Engine<br/>(Naukri.com Listings)"]
+    B --> P["Optional direct employer feeds"]
+    P --> F
     C --> F["Tier-1 Gate: Stale Dates, Seniority & Off-Domain Pruning"]
     D --> F
     F --> H["Tier-1 Gate: Closed-Job Pre-Filter"]
-    H --> G["Tier-1 Gate: Description and URL Experience Requirements<br/>(Rejects > 2 YOE min & > 3 YOE ceiling)"]
+    H --> G["Tier-1 Gate: Experience requirements and verified fresher eligibility"]
     G --> J["Freshness Engine (seen_jobs.json)"]
     J --> E["Native Job Identity & Cross-Platform Deduplication"]
     E --> I["Tier-2 Gate: AI Semantic Decision Gatekeeper"]
@@ -83,15 +93,17 @@ flowchart TD
     L --> M["Analytics Logger<br/>(run_log.csv)"]
 ```
 
-1. **Dual Sourcing Engines**:
+1. **Job sources**:
+   - **Direct employers (optional)**: Fetch each selected catalogue once per run and match the active profile locally. Fetch additional descriptions only for relevant postings.
    - **JobSpy (Free, Local)**: Queries LinkedIn directly with full description fetching for accurate skill matching, discovering direct corporate ATS application links (Workday, Greenhouse, Taleo) for free.
-   - **Firecrawl Search v2 (Cloud)**: Targets direct Naukri listing paths with optional full markdown parsing to bypass anti-bot protections.
+   - **Naukri via Firecrawl** combines quoted and unquoted searches. Page requests are shared by native posting ID across titles and queries. The parser separates requirements from employer history and related jobs. A remote or freelance clue can trigger a page check when the listed office is elsewhere. The posting must confirm remote work without a conflicting location requirement. Missing city evidence appears as "Location unconfirmed".
+   - Ordinary matches get page checks first. Up to two additional candidates per run can use remaining slots within the existing per-role limits. Set `firecrawl.verification_limit` to `0` to disable those extra checks. Frugal mode reads only snippets. If verification fails, the original restrictions remain in force.
 2. **Two-Tier Quality Gating**:
    - **Tier-1 Deterministic Engine**:
      - Collects all detected mandatory experience requirements from description bodies and Naukri URL slugs (`-1-to-2-years-`). Preferred experience is excluded from the mandatory ceiling; a low URL range cannot override a higher explicit description requirement. Relevant excerpts reach the AI even when they occur after the first 400 description characters.
      - Detects and drops senior listings (`Senior`, `Sr.`, `Lead`, `Manager`, `Architect`, `Principal`, `Director`).
      - Prunes off-domain noise (`Receptionist`, `Voice Process`, `Telecaller`, `Customer Service`, `SME`, `Engineer II/III`).
-     - Enforces a strict **Range Ceiling Gate** (`max_range_ceiling_years: 3.0`) to drop wide ranges (`0–5`, `0–7`, `2–5`, `2–6 YOE`) while keeping authentic entry-level (`0–2`, `1–3 YOE`, `Fresher`).
+     - The default upper limit is three years. A Naukri range starting at zero and ending at four or five years can qualify when the posting explicitly welcomes freshers. Mandatory experience requirements still apply. Ranges such as 2–5 and 0–7 remain excluded with the default settings.
      - **Closed-Job Pre-Filter**: Automatically drops postings where the description shows `"No longer accepting applications"` or `"Job has expired"`.
    - **Tier-2 AI Semantic Decision Gatekeeper**:
      - Evaluates candidates in a single batch via OpenRouter's free tier (`nvidia/nemotron-3-ultra-550b-a55b:free` or `openrouter/free`).
@@ -100,7 +112,7 @@ flowchart TD
    - Remembers previously seen jobs in `seen_jobs.json` with a 45-day rolling retention window.
    - New listings are highlighted as **`🟢 NEW`** (Bold Green).
    - Repeated listings from earlier runs are tagged as **`⚪ SEEN`** (Slate Gray).
-   - Naukri listings older than the configured lookback window (scales dynamically with `hours_old`: `max(1, (hours_old + 12) // 24)` days, 1 day by default for 24h) decoded from URL slugs are automatically dropped.
+   - New leads appear first. LinkedIn and employer feeds default to 24 hours. Naukri defaults to 48 hours, using a calendar date range for discovery. An explicit age in a freshly fetched Naukri header takes precedence over the date encoded in the job ID. Without that age, Heimdall includes the cutoff date. Day-level dates are approximate. An unreadable date is flagged for review.
 4. **Interactive Triple-Tab Excel Output & Persistent Memory**:
    - Clickable native **"Apply Now"** buttons jump straight to the application page.
    - Application Status dropdowns with 10 options: `Not Applied`, `Applied`, `Referral Requested`, `Screening Call`, `Interviewing`, `Assessment`, `Rejected`, `Offer Received`, **`Ignored`** (slate-gray), and **`Not Accepting Applications`** (crimson).
@@ -110,21 +122,27 @@ flowchart TD
    - **Dual Output**: Generates both a timestamped archive in `leads/` (e.g. `leads/Job_Leads_2026-10-14_011000.xlsx`) and the stable desktop anchor `Tracker_Latest.xlsx`.
    - **Tab 2: Applied & In Progress**: Permanent Kanban board tracking active applications across all past and future runs. Postings marked as `Ignored` or `Not Accepting Applications` are automatically excluded to keep your active pipeline clean.
    - **Tab 3: Run Summary**: Full audit table displaying raw candidates, filter drops (including closed postings), and credit consumption.
+   - **Posting audit** — Each run with candidates saves a CSV in `audits/` or `profiles/<name>/audits/`, even if every candidate is rejected. Naukri hits share one row per posting ID. JobSpy and employer feeds record individual results. Check `initial_checks`, `page_check`, `evidence`, `outcome` and `reasons` for the decision path, including AI rejections. These files are ignored by Git. They omit full descriptions and prompts.
    - **Protected Against File Locks**: If open in Excel, saves safely to `_Latest.xlsx` without crashing.
 
 ---
 
 ## 🤝 How to Share This Tool with Friends
 
-The distributable **`Project-Heimdall.zip`** can be built locally (gitignored to keep the repo lightweight) containing the clean, universal core Data Analyst pipeline.
+Build a shareable archive from the local release tag. Git includes the committed files and leaves private profiles, keys and workbooks out.
+
+```bash
+git archive --format=zip --prefix=Project-Heimdall-v1.5.0/ -o Project-Heimdall-v1.5.0.zip v1.5.0
+```
 
 When sharing this project or creating a custom package for a friend, follow these privacy rules:
 
-### ✅ Core Package Files (Included in `Project-Heimdall.zip`):
-- `config.yaml` (their Data Analyst search configuration)
+### ✅ Core package files
+- `config.yaml` (shared four-role search configuration)
 - `requirements.txt` (dependencies)
 - `.env.example` (API key template)
 - `.gitignore` (prevents accidental credential leaks)
+- `.gitattributes` (Windows batch file line endings)
 - `LICENSE` (MIT License)
 - `CHANGELOG.md` (version history & release notes)
 - `url_utils.py` (shared URL canonicalizer & identity query isolation)
@@ -132,15 +150,21 @@ When sharing this project or creating a custom package for a friend, follow thes
 - `run_lock.py` (process-owned run locking)
 - `extractor.py` (skills extraction logic)
 - `scraper.py` (scraping engine)
+- `naukri.py` (listing details and eligibility checks)
+- `posting_audit.py` (per-posting decision history)
+- `portals.py` (public employer board connectors and registry)
+- `search_profiles.py` (private configuration overrides)
 - `ai_gatekeeper.py` (Tier-2 AI semantic decision gatekeeper)
 - `excel_generator.py` (Excel builder)
-- `main.py` (Data Analyst CLI orchestrator)
+- `main.py` (command-line entry point and version)
 - `run.bat` (1-click interactive runner)
 - `run_scheduled.bat` (headless scheduler runner)
 - `README.md` (this guide)
 - `tests/` (unit and regression test suite)
 
 ### ⛔ NEVER Share These Files:
+- `profiles/` (personal settings, workbooks, history and logs; ignored by Git).
+- `audits/` and `posting_audit_*.csv` (private search and rejection history).
 - **`.env`** (⚠️ Contains your private API key! Never share this file).
 - `seen_jobs*.json` (Contains your personal run history).
 - `applications*.json` (Your personal application notes).
@@ -159,7 +183,7 @@ Ensure Python 3.10+ (tested and verified up to Python 3.13) is installed.
 
 ### Step 2: Set Up API Keys (Optional but Recommended)
 1. In the project folder, make a copy of `.env.example` and rename it to `.env`.
-2. Get a free API key with 1,000 free credits/month from [Firecrawl.dev](https://www.firecrawl.dev).
+2. For Naukri, create a key at [Firecrawl](https://www.firecrawl.dev) and check your available credits.
 3. (Optional) Get a free API key from [OpenRouter.ai](https://openrouter.ai) to enable the Tier-2 AI Semantic Decision Gatekeeper using free models (`nvidia/nemotron-3-ultra-550b-a55b:free` or `openrouter/free`).
 4. Paste the keys inside `.env`:
    ```env
@@ -172,7 +196,7 @@ Ensure Python 3.10+ (tested and verified up to Python 3.13) is installed.
 
 #### 🪟 On Windows:
 - **1-Click Launch**: Double-click **`run.bat`**.
-  - Automatically verifies dependencies, displays the scraping mode countdown, and writes `Tracker_Latest.xlsx`.
+  - The launchers prefer `.venv`, then `venv`, then a system Python installation. The interactive launcher checks dependencies and offers a mode selection.
 - **Command Line**:
   ```cmd
   py -m pip install -r requirements.txt
@@ -202,10 +226,54 @@ python3 main.py --mode balanced
 
 ## ⚙️ How to Customize for Your Own Role & City
 
-You can tailor Project Heimdall to any tech stack, city, or experience level across three tiers:
+### Private search profiles
+
+Create the folder `profiles` and save a file such as `profiles/local.yaml`. Only include fields you want to override. Nested settings are merged, while each supplied list replaces its public counterpart.
+
+```yaml
+search:
+  job_titles: ["Data Analyst", "SQL Developer"]
+  location: Hyderabad
+  hours_old: 24
+  direct_portals: false
+  portal_ids: []  # All 14 when enabled. To limit the selection, use e.g. [bosch, mongodb].
+skills_filter:
+  target_skills: ["SQL", "Excel", "Python", "Power BI"]
+```
+
+Run from the repository root. On Windows with a virtual environment, replace `python` with `.\.venv\Scripts\python.exe` if needed.
+
+```bash
+python main.py --dry-run                          # Shared defaults
+python main.py --profile local --dry-run          # Preview effective settings offline
+python main.py --profile local                    # Use the private settings
+python main.py --profile local --portals          # Include employer feeds for this run
+python main.py --profile local --portals-only     # Skip LinkedIn and Firecrawl
+```
+
+Precedence is base config → private profile → CLI overrides. Use `--profile local` for `profiles/local.yaml`. Each profile writes its own `Tracker_Latest.xlsx`, `leads/`, `audits/`, `applications.json`, `seen_jobs.json` and `run_log.csv` under `profiles/local/`. Profile names use lowercase letters, digits, hyphens and underscores. A missing profile stops the run. `--output` is reserved for runs without a profile. The default launchers use the shared configuration.
+
+Git ignores the entire `profiles/` directory. External search providers still receive search terms. When enabled with a key, OpenRouter receives the target titles, preferred skills, location and job excerpts. Set `ai_gatekeeper: {enabled: false}` in your profile to turn this off.
+
+### Direct employer feeds
+
+Set `search.direct_portals: true` to include employer feeds by default in a profile. Select by ID under `search.portal_ids`:
+
+| Provider | Employer IDs |
+| --- | --- |
+| Greenhouse | `mongodb`, `okta`, `zscaler`, `databricks`, `gitlab` |
+| SmartRecruiters | `bosch`, `nagarro`, `sopra-steria`, `sutherland`, `wns`, `freshworks`, `allegis` |
+| Lever | `ahead` |
+| Ashby | `snowflake` |
+
+The portal filter looks for a configured title phrase and location in the posting metadata, then checks the publication date (creation date on Lever) against `hours_old`. A recent edit alone does not count. SmartRecruiters defaults to India (`search.portal_country: in`). The other catalogues use the employer's public board. The main seniority, experience, duplicate and optional AI checks still apply.
+
+Per employer, `search.portal_max_pages` defaults to 10 SmartRecruiters pages of 100. `search.portal_max_details` defaults to 12 extra detail requests for Greenhouse or SmartRecruiters. A cap or failed response marks that feed incomplete and retains usable rows. If a portal-only run is incomplete with zero usable results, it exits with code 1 and preserves the tracker. A complete zero-match run refreshes it. Use a separate profile for experiments.
+
+Each successfully exported job is recorded in the profile's 45-day freshness history. AI-rejected and failed exports do not mark new URLs as seen. Earlier history is retained. The run log migrates existing v1–v6 files with `N/A` for unknown historical counts.
 
 ### Tier 1: Configuration File (`config.yaml`) — *No Python Knowledge Needed*
-Edit [`config.yaml`](config.yaml) to match your exact career path:
+These are the main fields available in [`config.yaml`](config.yaml) or a private profile:
 
 ```yaml
 search:
@@ -222,17 +290,23 @@ search:
   # 3. Experience Ceiling & Strict Range Ceiling (in years)
   # NOTE: Setting max_experience_years > 2 automatically disables the Fresher/Junior Title Gate!
   max_experience_years: 2
-  max_range_ceiling_years: 3   # Strict range ceiling: discard wide ranges (e.g. 0-5, 0-7, 2-5, 2-6)
+  max_range_ceiling_years: 3   # Default upper limit for advertised ranges
 
   # 4. Target Platforms
   platforms:
     - "linkedin"
 
-  # 5. Lookback Window (24 hours for daily sweeps, 72 for weekend catchup)
+  # 5. LinkedIn and direct employers
   hours_old: 24
 
+firecrawl:
+  hours_old: 48
+  query_strategy: hybrid  # exact, relaxed or hybrid
+  clean_job_description: true
+  verification_limit: 2   # Per run, within the existing page budget
+
 skills_filter:
-  # 6. Tech stack keywords (matches are auto-highlighted in Excel Column F)
+  # 6. Tech stack keywords (matches appear in column F)
   target_skills:
     - "SQL"
     - "Python"
@@ -242,6 +316,8 @@ skills_filter:
 ```
 
 ### Tier 2: Quick Command-Line Overrides
+Use `--hours` to override every source for one run. The more specific `--naukri-hours` wins for Naukri when both are present. A configuration without `firecrawl.hours_old` inherits `search.hours_old`.
+
 Perform instant one-off sweeps for a different role, location, or timeframe without modifying `config.yaml`:
 ```bash
 # Windows
@@ -254,7 +330,7 @@ python3 main.py --role "Python Developer" --location "Remote" --hours 24 --mode 
 ### Tier 3: Advanced Portals & Regional Filters (`scraper.py`)
 For advanced users targeting non-metro cities or proprietary company career portals:
 - **Regional Cities:** If searching Tier-2 cities (e.g. *Kochi, Indore, Coimbatore, Jaipur*), add the city name to `KNOWN_CITIES` in `scraper.py` so Naukri company names are cleanly parsed from URL slugs.
-- **Role Keywords:** If searching niche roles like DevOps or QA, add keywords to `ROLE_KEYWORDS` in `scraper.py` to keep company names pristine.
+- **Role keywords:** The Naukri parser recognizes configured title prefixes before applying its fallback keyword rules.
 - **Custom Enterprise ATS:** Add specific corporate job board domains to `KNOWN_ATS_JOB_PATTERNS` or `KNOWN_ENTERPRISE_PORTALS` in `scraper.py` to whitelist proprietary company portals.
 
 ---
@@ -266,18 +342,20 @@ When launching [`run.bat`](run.bat), an interactive menu prompts for intensity:
 ```text
 =====================================================================
 Select Scraping Intensity for Today:
-  [1] Balanced   (~24 credits) - Recommended: Full Markdown on top 4 listings
-  [2] Frugal     (  8 credits) - Quick search scan
-  [3] Exhaustive (~48 credits) - Deep Monday sweep
+  [1] Balanced   - Check up to 4 Naukri pages per role
+  [2] Frugal     - Search snippets only
+  [3] Exhaustive - Check up to 10 Naukri pages per role
 =====================================================================
 Auto-selecting [1] in 5 seconds...
 ```
 
-| Mode | Firecrawl Depth | Cost per Run (4 roles) | Ideal Usage |
-| :--- | :--- | :--- | :--- |
-| **Frugal** | Fast SERP snippet search (no page scrape) | **8 credits** (or 2 credits for 1 role) | Daily background sweeps via Task Scheduler (~240 credits/month). |
-| **Balanced** | Full Markdown scrape on top 4 listings/role | **~24 credits** | Active application days where you want deep skill extraction. |
-| **Exhaustive** (alias: **`deep`**) | Full Markdown scrape on top 10 listings/role | **~48 credits** | Weekly Monday sweeps to capture the entire market with full text extraction. |
+| Mode | Search requests for four roles in hybrid mode | Maximum page requests |
+| :--- | ---: | ---: |
+| **Frugal** | 8 | 0 |
+| **Balanced** | 8 | 16 |
+| **Exhaustive** (alias **`deep`**) | 8 | 40 |
+
+Each search requests up to 10 hits. Only one query per role runs with `exact` (quoted) or `relaxed` (unquoted). Rate-limit retries may add requests. New listings with matching title words get priority for detailed checks. Leads outside the page budget or with unavailable details use the search excerpt. Check requirements on the original posting before applying. The run log tracks raw hits, distinct IDs, pages read, failed page requests and the change in credit balance.
 
 > [!TIP]
 > **CLI Ergonomics (`--mode deep`):**
@@ -287,9 +365,11 @@ Auto-selecting [1] in 5 seconds...
 
 ## 📊 Understanding the Triple-Tab Excel Tracker
 
-Every run generates both:
+By default, a successful run writes two workbooks.
 1. **Timestamped Archive**: `leads/Job_Leads_YYYY-MM-DD_HHMMSS.xlsx`
 2. **Stable Desktop Anchor**: `Tracker_Latest.xlsx`
+
+A completed search with no matches refreshes the workbook with an empty shortlist. If no source finishes and no eligible leads survive, Heimdall exits with code 1 and preserves the previous workbook. An incomplete `--portals-only` run with no leads has the same safeguard. Usable leads from partial results can still be exported.
 
 ### Tab 1: Active Job Leads
 Contains 12 structured, interactive columns:
@@ -316,14 +396,7 @@ A dedicated view displaying every job you have marked as `Applied`, `Interviewin
 - Edits made on this sheet automatically sync back to `applications.json`!
 
 ### Tab 3: Run Summary
-An audit sheet tracking funnel metrics for transparency:
-- **Run Timestamp & Mode**
-- **Total Raw Candidates Gathered** (Firecrawl + JobSpy)
-- **Senior Roles Filtered**
-- **Experience Ceiling Filtered (> 2 YOE)**
-- **Closed / Expired Postings Filtered**
-- **Final Verified Leads Retained**
-- **Firecrawl Credits Consumed**
+See the run time, mode, source windows, raw candidates, employer feed failures, Naukri page checks, rejection counts, retained leads by source and Firecrawl credits. For a specific job, look up its URL in the corresponding `posting_audit_*.csv` file.
 
 ---
 
@@ -340,7 +413,7 @@ You can have Windows automatically run a silent Frugal scan every morning at 8:0
 *(Replace `C:\path\to\Project-Heimdall` with your actual project directory path).*
 
 - Uses [`run_scheduled.bat`](run_scheduled.bat), which includes automatic 5 MB log rotation, timestamp logging, and unbuffered execution.
-- Runs in **Frugal mode** (costs only 8 credits/day = ~240/month, safely inside the 1,000 free monthly tier).
+- Runs in **Frugal mode** using search snippets without separate page requests.
 
 ### 🍎 macOS & Linux (`cron`)
 To schedule Project Heimdall to run automatically at 8:00 AM every day on macOS or Linux:
@@ -373,7 +446,11 @@ Project-Heimdall/
 ├── ledger_utils.py           # Identity migration and recovery backups
 ├── run_lock.py               # OS-held run lock with crash recovery
 ├── extractor.py              # Skill keyword matcher & experience/work-mode parser
-├── scraper.py                # Dual engine orchestrator, ceiling filter, senior filter & seen ledger
+├── scraper.py                # Source orchestration, eligibility checks and seen ledger
+├── naukri.py                 # Listing sections, header fields and posting age
+├── posting_audit.py          # Private per-run CSV of posting decisions
+├── portals.py                # Employer catalogue registry and four connectors
+├── search_profiles.py        # Private profiles and settings validation
 ├── ai_gatekeeper.py          # Tier-2 AI Semantic Decision Gatekeeper (OpenRouter free model integration)
 ├── excel_generator.py        # 12-column openpyxl builder with dropdowns, dual output, Tab 2 Kanban & Tab 3 audit
 ├── main.py                   # CLI orchestrator, credit delta checks & CSV migration logger
@@ -381,6 +458,7 @@ Project-Heimdall/
 ├── run_scheduled.bat         # Headless unattended runner with 5MB log rotation
 ├── Tracker_Latest.xlsx       # Stable desktop anchor for daily tracking
 ├── leads/                    # Timestamped historical archive folder (auto-generated)
+├── audits/                   # Posting decisions for the default profile
 ├── seen_jobs.json            # Persistent URL ledger with 45-day rolling pruning
 ├── applications.json         # Persistent application status & notes ledger
 ├── run_log.csv               # Historical telemetry: timestamp, mode, credits, candidates, drops
@@ -390,6 +468,8 @@ Project-Heimdall/
     ├── test_experience_order.py
     ├── test_nan_url.py
     ├── test_job_automation_hardening.py
+    ├── test_profiles_and_portals.py
+    ├── test_naukri.py
     └── test_review_regressions.py
 ```
 
@@ -402,13 +482,13 @@ Project-Heimdall/
 | `openpyxl` | Dynamic Excel dashboard generation | Native conditional formatting, cell dropdown validation, formula protection, and multi-sheet preservation. |
 | `pyyaml` | Configuration parser | Clean, human-readable settings structure for zero-code user customization. |
 | `requests` | Resilient HTTP transport | Handles REST communication with Firecrawl API & OpenRouter AI endpoint. |
-| `python-dotenv` | Local environment security | Zero-leak isolation of private API credentials from git tracking. |
+| `python-dotenv` | Local settings | Loads API keys from the Git-ignored `.env` file. |
 
 ---
 
 ## 🧪 Testing & Production Verification
 
-The entire codebase is verified by **89 automated unit and acceptance tests** covering URL validation, date bounds, ceiling range-blanking, closed posting detection, AI fail-open classification, string-boolean and NaN sanitization, conflict precedence preservation, atomic persistence, formula injection protection, hidden provenance stamps, Kanban memory persistence, multi-tab sync, archive resurrection prevention, post-AI source count reconciliation, source failure classification, malformed-response handling, deterministic location resolution, and multi-file sync precedence.
+The automated tests cover Naukri page budgets, remote work and fresher evidence, per-posting audit files, source-specific windows, private profile isolation, portal pagination, partial failure recovery, exported-only freshness, CSV upgrades, URL validation, date bounds, experience limits, closed postings, AI fallback, application tracking and synchronization, atomic persistence, formula injection protection and post-AI source counts.
 
 To run the complete test suite:
 ```powershell
@@ -444,4 +524,4 @@ py -m unittest discover tests -v
 This project is licensed under the [MIT License](LICENSE) - see the LICENSE file for details.
 
 ### Disclaimer
-Project Heimdall scrapes publicly reachable job pages for personal job-search use. LinkedIn and Indeed prohibit automated scraping in their Terms of Service and may block your IP — use it at your own risk and keep the request rate low. When the Firecrawl engine is enabled, your search queries (role + city) are sent to Firecrawl's cloud API; JobSpy traffic stays on your machine.
+Use Heimdall for personal job searches and check each platform's terms and usage limits. JobSpy makes requests from your machine. Firecrawl receives Naukri search terms and selected posting URLs. When enabled, OpenRouter receives your target roles, skills, location and job excerpts. Check the original posting before applying.

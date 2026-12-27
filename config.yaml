@@ -17,9 +17,9 @@ search:
   # Experience level filter & ceiling gate
   experience_filter: "0-2 years"
   max_experience_years: 2      # Strict ceiling: discard jobs requiring > 2 years minimum
-  max_range_ceiling_years: 3   # Strict range ceiling: discard wide ranges (e.g. 0-5, 0-7, 2-5, 2-6)
+  max_range_ceiling_years: 3   # Default upper limit. See firecrawl.verification_limit for 0–5 listings.
   
-  # Max age of job postings in hours (24h for fresh daily listings)
+  # LinkedIn and optional employer feeds. Naukri has a separate window below.
   hours_old: 24
   
   # Target number of jobs to fetch per title via JobSpy (kept at 12 to prevent LinkedIn 429 rate limits)
@@ -44,21 +44,22 @@ modes:
     deep_scrape: false
     timeout: 20
     jobspy_results: 8
-    description: "8 credits total: Fast SERP snippets (4 roles x 2 search credits)"
+    description: "Search snippets only, no individual page requests"
 
   balanced:
-    search_limit_per_role: 4
+    search_limit_per_role: 10
+    detail_limit_per_role: 4
     deep_scrape: true
     timeout: 60
     jobspy_results: 12
-    description: "24 credits total: Full markdown on top 4 listings per role (4 roles x (2 search + 4 scrape))"
+    description: "Check up to 4 distinct Naukri pages per role"
 
   exhaustive:
     search_limit_per_role: 10
     deep_scrape: true
     timeout: 60
     jobspy_results: 14
-    description: "48 credits total: Full markdown on top 10 listings per role (4 roles x (2 search + 10 scrape))"
+    description: "Check up to 10 distinct Naukri pages per role"
 
   deep:
     search_limit_per_role: 10
@@ -69,6 +70,10 @@ modes:
 
 firecrawl:
   enabled: true
+  hours_old: 48
+  query_strategy: hybrid   # exact (quoted), relaxed (unquoted), or hybrid (both)
+  clean_job_description: true
+  verification_limit: 2   # Per run, inside the normal page budget. Set to 0 to disable.
 
 # ==============================================================================
 # AI Decision Gatekeeper (Tier 2 - Semantic Validation)

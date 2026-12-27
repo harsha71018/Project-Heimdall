@@ -5,6 +5,7 @@ import uuid
 import yaml
 import argparse
 from datetime import datetime
+from pathlib import Path
 
 # Ensure UTF-8 output encoding on Windows consoles
 if sys.platform.startswith("win"):
@@ -14,21 +15,38 @@ if sys.platform.startswith("win"):
     except Exception:
         pass
 
-from scraper import MultiPlatformJobScraper
+from scraper import MultiPlatformJobScraper, record_retention
 from excel_generator import ExcelDashboardGenerator
 from ai_gatekeeper import AIGatekeeper
 from run_lock import acquire_run_lock, release_run_lock
+from search_profiles import apply_profile, load_config, validate_config
+from portals import selected_boards
 
-RUN_LOG_HEADERS = [
+__version__ = "1.5.0"
+
+V5_HEADERS = [
     "timestamp", "mode", "credits_used", "fc_candidates", "fc_markdown_hits",
     "fc_retained", "jobspy_candidates", "jobspy_retained", "total_unique_jobs",
     "dropped_stale_naukri", "dropped_future_naukri", "unparseable_naukri_dates",
     "dropped_senior_title", "dropped_experience_ceiling", "dropped_closed_job"
 ]
 
+V6_HEADERS = V5_HEADERS + [
+    "dropped_ai_gatekeeper", "portal_candidates", "portal_retained",
+    "portal_queries_attempted", "portal_queries_successful", "portal_errors",
+]
+
+RUN_LOG_HEADERS = V6_HEADERS + [
+    "search_hours", "naukri_hours", "naukri_query_strategy", "fc_queries_attempted",
+    "fc_queries_successful", "fc_unique_ids", "fc_detail_attempts", "fc_detail_errors",
+    "dropped_location_naukri",
+]
+
 # Schemas shipped before the current header list. Existing run_log.csv files MUST
 # stay recognised or the run log silently stops appending for existing users.
 LEGACY_RUN_LOG_HEADERS = [
+    V6_HEADERS,
+    V5_HEADERS,
     [  # v1 - 7 columns
         "timestamp", "mode", "credits_used", "fc_candidates",
         "fc_retained", "jobspy_retained", "total_unique_jobs"
@@ -57,7 +75,7 @@ def migrate_and_append_run_log(log_file: str, row_data: dict) -> bool:
     Logs run analytics to run_log.csv with backward-compatible schema migration.
     - If file does not exist or is empty, creates it with RUN_LOG_HEADERS and writes the row.
     - If existing headers match RUN_LOG_HEADERS, appends the new row in append mode.
-    - If existing headers match recognized 7-col or 8-col legacy schemas, performs an atomic
+    - If existing headers match a recognized legacy schema, performs an atomic
       migration by copying transformed rows to a process-scoped temporary file, appending
       the new row, and replacing the original file via os.replace.
     - If existing headers are unrecognized, preserves the file byte-for-byte without
@@ -137,44 +155,24 @@ def format_run_log_status(log_updated: bool, log_file: str) -> str:
     return f"[!] Run Log Update Skipped / Failed     : {abs_path}"
 
 
-def load_config(config_path: str = "config.yaml") -> dict:
-    """Loads configuration from YAML file."""
-    if not os.path.exists(config_path):
-        print(f"[!] Config file '{config_path}' not found, using default configuration.")
-        return {
-            "search": {
-                "job_titles": ["Data Analyst"],
-                "location": "Hyderabad",
-                "hours_old": 24,
-                "results_wanted_per_role": 20,
-                "platforms": ["linkedin", "indeed", "glassdoor"],
-                "indeed_country": "india"
-            },
-            "default_mode": "balanced",
-            "modes": {
-                "balanced": {"search_limit_per_role": 4, "deep_scrape": True, "timeout": 60}
-            },
-            "output": {
-                "filename": "Job_Applications_Tracker.xlsx",
-                "sheet_name": "Active Job Leads"
-            }
-        }
-    with open(config_path, "r", encoding="utf-8") as f:
-        return yaml.safe_load(f) or {}
-
-
 LOCK_FILE = "heimdall.lock"
 
 
 def parse_args():
     """Parses command-line arguments."""
     parser = argparse.ArgumentParser(description="Automated Multi-Platform Job Hunter & Excel Generator")
+    parser.add_argument("--version", action="version", version=f"Project Heimdall v{__version__}")
     parser.add_argument("--mode", type=str, choices=["frugal", "balanced", "exhaustive", "deep"], help="Scraping intensity mode")
     parser.add_argument("--role", type=str, help="Specific job role to search for (overrides config)")
     parser.add_argument("--location", type=str, help="Location to search for (overrides config)")
-    parser.add_argument("--hours", type=int, help="Max job age in hours (e.g. 24, 72)")
+    parser.add_argument("--hours", type=int, help="Override the lookback for all sources")
+    parser.add_argument("--naukri-hours", type=int, help="Override only Naukri, taking precedence over --hours")
     parser.add_argument("--output", type=str, help="Output Excel filename")
     parser.add_argument("--config", type=str, default="config.yaml", help="Path to config.yaml")
+    parser.add_argument("--profile", help="Private overrides from profiles/NAME.yaml with separate outputs")
+    sources = parser.add_mutually_exclusive_group()
+    sources.add_argument("--portals", action="store_true", help="Include the configured direct employer feeds")
+    sources.add_argument("--portals-only", action="store_true", help="Search only direct employers, skipping JobSpy and Firecrawl")
     parser.add_argument("--dry-run", action="store_true", help="Validate configuration and simulate run without scraping")
     args = parser.parse_args()
     if args.mode == "deep":
@@ -184,19 +182,45 @@ def parse_args():
 
 def main():
     args = parse_args()
-    config = load_config(args.config)
+    try:
+        config = load_config(args.config)
+        if Path(args.config).resolve().is_relative_to(Path("profiles").resolve()):
+            raise ValueError("Use --profile NAME to load private settings with their own tracker")
+        if args.profile is not None:
+            if args.output:
+                raise ValueError("Private profiles write to their own tracker. Omit --output.")
+            apply_profile(config, args.profile)
+    except (OSError, ValueError, yaml.YAMLError) as exc:
+        sys.exit(f"Configuration error: {exc}")
 
     # Apply CLI overrides BEFORE initializing scraper
+    if not isinstance(config.get("search", {}), dict) or not isinstance(config.get("output", {}), dict):
+        sys.exit("Configuration error: search and output must be YAML mappings")
     config.setdefault("search", {})
     config.setdefault("output", {})
     if args.role:
         config["search"]["job_titles"] = [args.role]
     if args.location:
         config["search"]["location"] = args.location
-    if args.hours:
+    if args.hours is not None:
         config["search"]["hours_old"] = args.hours
+    if args.naukri_hours is not None or args.hours is not None:
+        if not isinstance(config.get("firecrawl", {}), dict):
+            sys.exit("Configuration error: firecrawl must be a YAML mapping")
+        config.setdefault("firecrawl", {})["hours_old"] = args.naukri_hours if args.naukri_hours is not None else args.hours
     if args.output:
         config["output"]["filename"] = args.output
+
+    if args.portals or args.portals_only:
+        config["search"]["direct_portals"] = True
+    if args.portals_only:
+        config["firecrawl"] = {"enabled": False}
+    config["search"]["portals_only"] = args.portals_only
+    try:
+        validate_config(config)
+        boards = selected_boards(config["search"])
+    except ValueError as exc:
+        sys.exit(f"Configuration error: {exc}")
 
     # Determine Active Mode (CLI flag > config default_mode > "balanced")
     active_mode = args.mode or config.get("default_mode", "balanced")
@@ -206,19 +230,32 @@ def main():
 
     roles = config["search"].get("job_titles", [])
     location = config["search"].get("location", "Hyderabad")
-    platforms = config["search"].get("platforms", [])
+    platforms = config["search"].get("platforms", ["linkedin"])
 
     print("=" * 70)
-    print("  [*] PROJECT HEIMDALL — AUTOMATED JOB DISCOVERY & TRACKER ENGINE")
+    print(f"  [*] PROJECT HEIMDALL v{__version__} — JOB DISCOVERY & APPLICATION TRACKER")
     print("=" * 70)
+    print(f"[+] PROFILE        : {args.profile or args.config}")
+    print(f"[+] TRACKER        : {args.output or config['output'].get('stable_filename', 'Tracker_Latest.xlsx')}")
     print(f"[+] ACTIVE MODE    : {active_mode.upper()}")
-    if scraper.deep_scrape:
-        print(f"[+] SCRAPE DEPTH   : Full Markdown extraction on top {scraper.search_limit_per_role} listings per role")
-    else:
-        print(f"[+] SCRAPE DEPTH   : Fast SERP snippet search (no page scraping)")
+    if args.portals_only:
+        print("[+] SOURCES        : Direct employers only")
+    elif config.get("firecrawl", {}).get("enabled", True):
+        print(f"[+] NAUKRI         : {scraper.naukri_hours}h, {scraper.query_strategy}, up to {scraper.search_limit_per_role} hits per query")
+        if scraper.deep_scrape:
+            print(f"[+] PAGE CHECKS    : Up to {scraper.detail_limit_per_role} distinct Naukri pages per role")
+            print(f"[+] VERIFICATION   : Up to {scraper.verification_limit} borderline postings within that budget per run")
+        else:
+            print("[+] PAGE CHECKS    : Search snippets only")
+    print(f"[+] FEED WINDOW    : {config['search'].get('hours_old', 24)}h (JobSpy and employer feeds)")
     print(f"[+] TARGET ROLES   : {', '.join(roles)}")
+    if args.dry_run:
+        print(f"[+] TARGET SKILLS  : {', '.join(scraper.extractor.target_skills)}")
     print(f"[+] LOCATION       : {location}")
-    print(f"[+] PLATFORMS      : {', '.join(platforms)}")
+    if not args.portals_only:
+        print(f"[+] PLATFORMS      : {', '.join(platforms)}")
+    if boards:
+        print(f"[+] EMPLOYER FEEDS : {', '.join(boards)}")
     print("-" * 70)
 
     if args.dry_run:
@@ -231,6 +268,8 @@ def main():
         sys.exit(2)
 
     try:
+        if args.profile:
+            os.makedirs(os.path.dirname(config["output"]["run_log_file"]), exist_ok=True)
         # Reload persistent state only after acquiring exclusive run ownership.
         scraper.seen_jobs = scraper._load_seen_jobs(max_days=45)
         # Pre-flight Credit Check
@@ -239,7 +278,7 @@ def main():
             print(f"[*] Firecrawl Live Balance : {start_credits:,} credits available.")
             if active_mode == "exhaustive" and start_credits < 50:
                 print("[!] Warning: Less than 50 credits remaining. Consider using 'balanced' or 'frugal' mode.")
-        else:
+        elif not args.portals_only:
             print("[*] Firecrawl Balance Check: No active key or endpoint unreachable (continuing gracefully).")
 
         # 1. Scrape and Enrich Jobs
@@ -251,23 +290,25 @@ def main():
             gatekeeper = AIGatekeeper(config)
             if gatekeeper.is_active:
                 pre_ai_count = len(enriched_jobs_df)
-                enriched_jobs_df = gatekeeper.filter_dataframe(enriched_jobs_df)
+                before_ai = enriched_jobs_df
+                enriched_jobs_df = gatekeeper.filter_dataframe(before_ai)
+                scraper.audit.after_ai(before_ai, enriched_jobs_df, gatekeeper.last_rejections)
                 last_dropped = getattr(gatekeeper, "last_dropped_count", None)
                 dropped_ai_count = last_dropped if isinstance(last_dropped, int) else max(0, pre_ai_count - len(enriched_jobs_df))
                 scraper.last_run_stats["dropped_ai_gatekeeper"] = dropped_ai_count
 
         # Reconcile per-engine retention counts after AI filtering
         if "_source_engine" in enriched_jobs_df.columns:
-            fc_post_ai = int((enriched_jobs_df["_source_engine"] == "firecrawl").sum())
-            jobspy_post_ai = int((enriched_jobs_df["_source_engine"] == "jobspy").sum())
-            scraper.last_run_stats["fc_retained"] = fc_post_ai
-            scraper.last_run_stats["jobspy_retained"] = jobspy_post_ai
-            enriched_jobs_df.drop(columns=["_source_engine"], inplace=True)
+            record_retention(enriched_jobs_df, scraper.last_run_stats)
+            enriched_jobs_df = enriched_jobs_df.drop(columns=["_source_engine", "_audit_id"], errors="ignore")
 
         # Post-flight Credit Check & Delta Computation
         end_credits = scraper.get_remaining_credits()
-        if isinstance(start_credits, int) and isinstance(end_credits, int):
-            credits_used = max(0, start_credits - end_credits)
+        if args.portals_only:
+            credits_used = 0
+            credit_audit_str = "Firecrawl disabled"
+        elif isinstance(start_credits, int) and isinstance(end_credits, int) and start_credits >= end_credits:
+            credits_used = start_credits - end_credits
             credit_audit_str = f"{start_credits:,} before -> {end_credits:,} after ({credits_used} credits used this run)"
         else:
             credits_used = "unknown"
@@ -287,7 +328,11 @@ def main():
         dropped_experience_ceiling = stats.get("dropped_experience_ceiling", 0)
         total_unique = len(enriched_jobs_df)
 
-        log_file = "run_log.csv"
+        log_file = config["output"].get("run_log_file", "run_log.csv")
+        audit_folder = config["output"].get("audit_dir", Path(log_file).parent / "audits")
+        audit_file = scraper.audit.save(audit_folder)
+        if audit_file:
+            print(f"[+] Posting audit: {audit_file}")
         row_data = {
             "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M"),
             "mode": active_mode,
@@ -305,7 +350,16 @@ def main():
             "dropped_experience_ceiling": dropped_experience_ceiling,
             "dropped_closed_job": stats.get("dropped_closed_job", 0),
             "dropped_ai_gatekeeper": stats.get("dropped_ai_gatekeeper", 0),
+            "search_hours": config["search"].get("hours_old", 24),
+            "naukri_hours": scraper.naukri_hours if not args.portals_only else "N/A",
+            "naukri_query_strategy": scraper.query_strategy if not args.portals_only else "N/A",
         }
+
+        for key in ("portal_candidates", "portal_retained", "portal_queries_attempted",
+                    "portal_queries_successful", "portal_errors", "fc_queries_attempted",
+                    "fc_queries_successful", "fc_unique_ids", "fc_detail_attempts",
+                    "fc_detail_errors", "dropped_location_naukri"):
+            row_data[key] = stats.get(key, 0)
 
         log_updated = migrate_and_append_run_log(log_file, row_data)
         log_status_str = format_run_log_status(log_updated, log_file)
@@ -314,52 +368,53 @@ def main():
         output_filename = args.output if args.output else None
         dashboard_gen = ExcelDashboardGenerator(config)
 
-        if enriched_jobs_df.empty:
-            total_raw_candidates = fc_candidates + jobspy_candidates
-            fc_successful = stats.get("fc_queries_successful", 0)
-            jobspy_successful = stats.get("jobspy_queries_successful", 0)
-            has_any_successful_query = (fc_successful + jobspy_successful) > 0
+        if boards:
+            print(f"[*] Employers: {row_data['portal_retained']} retained from "
+                  f"{row_data['portal_candidates']} listings, "
+                  f"{row_data['portal_queries_successful']}/{len(boards)} feeds complete, "
+                  f"{row_data['portal_errors']} incomplete or failed.")
 
-            # An execution is classified as a source failure ONLY if zero raw candidates were gathered
-            # AND not a single query succeeded cleanly across any enabled platform
-            all_sources_failed = (total_raw_candidates == 0) and not has_any_successful_query
-
-            print("\n" + "=" * 70)
-            if all_sources_failed:
-                print("[!] ERROR: All attempted job scraping sources failed due to network or API connection errors.")
-                print("    No platforms could be reached. Please check your internet connection or credentials.")
-            else:
-                print("[!] No jobs matching criteria were returned today (zero new leads or all filtered).")
-                # When sources succeeded but produced 0 matching leads, refresh tracker with clean empty state
-                generated_file = dashboard_gen.generate(enriched_jobs_df, output_path=output_filename, run_stats=row_data)
-                scraper.save_seen_jobs()
-                print(f"[+] Output File Refreshed             : {os.path.abspath(generated_file)}")
-            print(f"    - Funnel Filter Drops           : {dropped_senior_title} senior, {dropped_experience_ceiling} ceiling, {stats.get('dropped_closed_job', 0)} closed, {stats.get('dropped_ai_gatekeeper', 0)} AI-rejected, {stats.get('dropped_unlisted_host', 0)} unlisted-host URLs, {dropped_stale_naukri} stale Naukri, {dropped_future_naukri} future Naukri ({unparseable_naukri_dates} unparseable retained)")
-            print(f"    - Firecrawl (Naukri / Verified) : {fc_retained} roles (from {fc_candidates} SERP candidates, {fc_markdown_hits} markdown hits)")
-            print(f"    - JobSpy (LinkedIn)             : {jobspy_retained} roles (from {jobspy_candidates} candidates)")
-            print(f"[+] Firecrawl Credit Audit              : {credit_audit_str}")
+        # Partial pages can yield useful leads. An empty export needs at least
+        # one completed source, even if a failed source returned raw rows.
+        has_completed_source = (
+            stats.get("fc_queries_successful", 0) > 0
+            or stats.get("portal_queries_successful", 0) > 0
+            or stats.get("jobspy_queries_successful", 0) > stats.get("jobspy_queries_partial", 0)
+        )
+        incomplete_portal_sweep = args.portals_only and row_data["portal_errors"] > 0
+        if enriched_jobs_df.empty and (not has_completed_source or incomplete_portal_sweep):
+            print("[!] Search failed or incomplete. Existing tracker preserved.")
             print(log_status_str)
-            print("=" * 70)
-            if all_sources_failed:
-                sys.exit(1)
-            sys.exit(0)
+            sys.exit(1)
 
-        # 2. Build Formatted Excel Tracker
-        generated_file = dashboard_gen.generate(enriched_jobs_df, output_path=output_filename, run_stats=row_data)
+        generated_file = dashboard_gen.generate(enriched_jobs_df, output_path=output_filename,
+                                               run_stats={**stats, **row_data})
+        if not enriched_jobs_df.empty:
+            scraper.save_seen_jobs(enriched_jobs_df)
 
-        # 3. Commit seen jobs ledger only after Excel write succeeds
-        scraper.save_seen_jobs()
-
-        # 4. Print Summary Box
         print("\n" + "=" * 70)
-        print(f"[+] SUCCESS! Total Active Opportunities Aggregated: {total_unique}")
-        print(f"    - Firecrawl (Naukri / Verified) : {fc_retained} roles (from {fc_candidates} SERP candidates, {fc_markdown_hits} markdown hits)")
-        print(f"    - JobSpy (LinkedIn)             : {jobspy_retained} roles (from {jobspy_candidates} candidates)")
-        print(f"    - Funnel Filter Drops           : {dropped_senior_title} senior, {dropped_experience_ceiling} ceiling, {stats.get('dropped_closed_job', 0)} closed, {stats.get('dropped_ai_gatekeeper', 0)} AI-rejected, {stats.get('dropped_unlisted_host', 0)} unlisted-host URLs, {dropped_stale_naukri} stale Naukri, {dropped_future_naukri} future Naukri ({unparseable_naukri_dates} unparseable retained)")
-        print(f"[+] Firecrawl Credit Audit              : {credit_audit_str}")
-        print(f"[+] Output File                         : {os.path.abspath(generated_file)}")
+        if enriched_jobs_df.empty:
+            print("[*] No jobs matched. Refreshed the tracker with an empty results sheet.")
+        else:
+            print(f"[+] Total active opportunities: {total_unique}")
+        if not args.portals_only:
+            print(f"    Naukri: {fc_retained} retained from {fc_candidates} hits ({row_data['fc_unique_ids']} distinct IDs)")
+            print(f"    Firecrawl: {row_data['fc_queries_successful']}/{row_data['fc_queries_attempted']} searches successful, "
+                  f"{fc_markdown_hits}/{row_data['fc_detail_attempts']} pages read, "
+                  f"{stats.get('fc_verification_attempts', 0)} verification checks, "
+                  f"{row_data['fc_detail_errors']} page errors, {row_data['dropped_location_naukri']} city mismatches, "
+                  f"{stats.get('dropped_invalid_company', 0)} invalid companies")
+            print(f"    JobSpy: {jobspy_retained} retained from {jobspy_candidates} candidates")
+        print(f"    Filtered: {dropped_senior_title} senior, {dropped_experience_ceiling} ceiling, "
+              f"{stats.get('dropped_closed_job', 0)} closed, {stats.get('dropped_ai_gatekeeper', 0)} AI-rejected, "
+              f"{stats.get('dropped_unlisted_host', 0)} unlisted-host URLs, {dropped_stale_naukri} stale Naukri, "
+              f"{dropped_future_naukri} future Naukri ({unparseable_naukri_dates} unparseable retained)")
+        print(f"[+] Firecrawl credit audit: {credit_audit_str}")
+        print(f"[+] Output file: {os.path.abspath(generated_file)}")
         print(log_status_str)
         print("=" * 70)
+        if enriched_jobs_df.empty:
+            sys.exit(0)
         print("\nNext Steps:")
         print(" 1. Open the generated Excel file.")
         print(" 2. Review the top extracted skills in column F.")

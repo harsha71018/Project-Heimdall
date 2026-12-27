@@ -15,6 +15,11 @@ ENV/
 .env
 .env.local
 
+# Private search settings and their trackers, ledgers and logs
+/profiles/
+audits/
+posting_audit_*.csv
+
 # IDE / Editor
 .vscode/
 .idea/

@@ -1,0 +1,2 @@
+# Windows Command Prompt requires CRLF in batch scripts.
+*.bat text eol=crlf

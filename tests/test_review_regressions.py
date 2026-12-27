@@ -399,9 +399,9 @@ class ReviewRegressions(unittest.TestCase):
         loc3 = scraper._extract_location_from_metadata(slug, "Data Analyst opening", default_loc="India")
         self.assertEqual(loc3, "Bengaluru")
 
-        # 4. When no known city matches anywhere, fall back to default_loc
+        # 4. The search location alone isn't evidence of the employer's location.
         loc_fallback = scraper._extract_location_from_metadata("https://example.com/job/1", "text", default_loc="Mysore")
-        self.assertEqual(loc_fallback, "Mysore")
+        self.assertEqual(loc_fallback, "Location unconfirmed")
 
     @patch("scraper.scrape_jobs")
     def test_dropped_closed_job_resets_across_runs(self, mock_scrape):

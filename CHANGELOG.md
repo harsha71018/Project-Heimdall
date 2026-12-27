@@ -5,6 +5,29 @@ All notable changes to Project Heimdall will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+## [1.5.0] - 2026-12-27
+
+### Added
+- Use `--profile NAME` for private search preferences, workbooks, application history, seen jobs and logs. Preview the effective settings with `--dry-run`.
+- Search 14 employer boards through Greenhouse, SmartRecruiters, Lever and Ashby with `--portals` or `--portals-only`.
+- Inspect a private CSV of posting links, search hits, page evidence and rejection reasons for each run that returns candidates, even when none qualify.
+- Check the installed release with `python main.py --version` or `run.bat --version`.
+
+### Changed
+- Naukri combines quoted and unquoted searches over 48 hours. LinkedIn and employer feeds use 24 hours. The shared four roles and Hyderabad location are unchanged. Use `--naukri-hours` for a separate Naukri window.
+- Up to two promising Naukri postings per run can use remaining page slots to verify remote work or fresher eligibility. A hiring office elsewhere or a 0–5 year range can qualify with explicit page evidence. Mandatory requirements still apply.
+- Run log schema v7 records employer activity, AI rejections, search windows, unique Naukri IDs, page checks and city mismatches. Existing v1–v6 logs migrate automatically.
+- Windows launchers prefer a local `.venv` or `venv` and return the job search exit code.
+
+### Fixed
+- Remove related jobs, employer history and navigation from Naukri descriptions. Prefer listing metadata for city, title, company and posting age. Reject conflicting work locations and show new leads first.
+- Share one Naukri page lookup per native ID across search variants and roles. Keep snippets available when a page request fails.
+- Preserve distinct Greenhouse posting IDs on supported employer links and flag listings that lack location evidence.
+- Mark new URLs seen only after a successful export. Retain valid postings on partial feed failures. Preserve the tracker when no source completes and no lead survives, or when an incomplete employer-only search yields no leads.
+- Use configured titles and preferred skills for AI domain matching and recognize custom Naukri title prefixes.
+
 ## [1.4.0] - 2026-11-20
 
 ### Added

@@ -33,6 +33,7 @@ class ExcelDashboardGenerator:
     APPLIED_TAB_NAME = "Applied & In Progress"
 
     def __init__(self, config: Dict[str, Any]):
+        self.experience_ceiling = config.get("search", {}).get("max_experience_years", 2)
         self.output_config = config.get("output", {})
         self.filename = self.output_config.get("filename", "Job_Applications_Tracker.xlsx")
         self.sheet_name = self.output_config.get("sheet_name", "Active Job Leads")
@@ -545,6 +546,8 @@ class ExcelDashboardGenerator:
             align_center = Alignment(horizontal="center", vertical="center")
             align_header = Alignment(horizontal="center", vertical="center", wrap_text=True)
             align_left = Alignment(vertical="center")
+            wrap_left = Alignment(vertical="center", wrap_text=True)
+            wrap_center = Alignment(horizontal="center", vertical="center", wrap_text=True)
             align_indent = Alignment(vertical="center", indent=1)
 
             thin_border = Border(
@@ -644,6 +647,11 @@ class ExcelDashboardGenerator:
                     c5.font = standard_font
                     c6.font = skill_font
                     c7.alignment = align_center
+                    # Keep the verified experience range and hiring office visible.
+                    if len(exp_raw) > 22 or len(work_mode_raw) > 22:
+                        ws.row_dimensions[row_idx].height = 48
+                        c3.alignment = c7.alignment = wrap_center
+                        c4.alignment = c5.alignment = c6.alignment = c8.alignment = wrap_left
                     c9.alignment = align_center
                     c11.alignment = align_center
                     c11.font = (
@@ -833,7 +841,7 @@ class ExcelDashboardGenerator:
                 jobspy_cands = int(stats.get("jobspy_candidates", 0) or 0)
             else:
                 jobspy_cands = int(stats.get("jobspy_retained", total_leads_val) or 0)
-            total_raw_candidates = fc_cands + jobspy_cands
+            total_raw_candidates = fc_cands + jobspy_cands + stats.get("portal_candidates", 0)
 
             credits_val = stats.get("credits_used", 0)
             sr_dropped = stats.get("dropped_senior_title", 0)
@@ -845,9 +853,25 @@ class ExcelDashboardGenerator:
                 ("Scraping Mode", mode_val),
                 ("Total Raw Candidates Gathered", total_raw_candidates),
                 ("Senior Roles Filtered", sr_dropped),
-                ("Experience Ceiling Filtered (> 2 YOE)", ceil_dropped),
+                (f"Experience Ceiling Filtered (> {self.experience_ceiling} YOE)", ceil_dropped),
                 ("Closed / Expired Postings Filtered", stats.get("dropped_closed_job", 0)),
                 ("AI Gatekeeper Rejected (Tier-2)", stats.get("dropped_ai_gatekeeper", 0)),
+                ("Employer Listings Scanned", stats.get("portal_candidates", 0)),
+                ("Employer Leads Retained", stats.get("portal_retained", 0)),
+                ("Employer Feeds Complete", stats.get("portal_queries_successful", 0)),
+                ("Employer Feeds Incomplete / Failed", stats.get("portal_errors", 0)),
+                ("JobSpy / Employer Window (hours)", stats.get("search_hours", "N/A")),
+                ("Naukri Window (hours)", stats.get("naukri_hours", "N/A")),
+                ("Naukri Search Strategy", stats.get("naukri_query_strategy", "N/A")),
+                ("Distinct Naukri Postings", stats.get("fc_unique_ids", 0)),
+                ("Naukri Pages Read", stats.get("fc_markdown_hits", 0)),
+                ("Naukri Verification Attempts", stats.get("fc_verification_attempts", 0)),
+                ("Naukri City Mismatches", stats.get("dropped_location_naukri", 0)),
+                ("Naukri Invalid Companies", stats.get("dropped_invalid_company", 0)),
+                ("Naukri Stale Postings", stats.get("dropped_stale_naukri", 0)),
+                ("Naukri Future Dates", stats.get("dropped_future_naukri", 0)),
+                ("Naukri Leads Retained", stats.get("fc_retained", 0)),
+                ("JobSpy Leads Retained", stats.get("jobspy_retained", 0)),
                 ("Final Verified Leads Retained", total_leads_val),
                 ("Firecrawl Credits Consumed", credits_val)
             ]

@@ -49,7 +49,9 @@ class AIGatekeeper:
         self.target_titles = config.get("search", {}).get("job_titles", ["Data Analyst", "SQL Developer"])
         self.max_experience_years = config.get("search", {}).get("max_experience_years", 2)
         self.location = config.get("search", {}).get("location", "India")
+        self.target_skills = config.get("skills_filter", {}).get("target_skills", [])
         self.last_dropped_count = 0
+        self.last_rejections = {}
 
     @staticmethod
     def _parse_bool(val: Any, default: bool = True) -> bool:
@@ -87,6 +89,7 @@ class AIGatekeeper:
 
     def filter_dataframe(self, df: pd.DataFrame) -> pd.DataFrame:
         self.last_dropped_count = 0
+        self.last_rejections = {}
         if df.empty:
             return df
 
@@ -116,12 +119,16 @@ class AIGatekeeper:
 
         roles_str = ", ".join(self.target_titles)
         system_prompt = (
-            f"You are an expert technical recruiter specializing in entry-level (0-{self.max_experience_years} YOE) staffing in {self.location}.\n"
+            f"You are an expert recruiter specializing in entry-level (0-{self.max_experience_years} YOE) staffing in {self.location}.\n"
             f"Target roles wanted: {roles_str}.\n"
+            f"Preferred skills (optional): {', '.join(self.target_skills)}.\n"
             f"Candidate ceiling: strictly <= {self.max_experience_years} years of experience.\n"
+            "A posting marked 'Fresher eligible' has explicit page evidence. A maximum in the advertised "
+            "range is not a mandatory minimum. Reject conflicting mandatory requirements. "
+            "A remote job's hiring office does not by itself restrict the worker's city.\n"
             "Evaluate each job listing:\n"
             f"- is_fresher_eligible (bool): true if a fresher/junior (0-{self.max_experience_years} years) is genuinely eligible. false if the role asks for >{self.max_experience_years} years, is a Senior/Lead/Architect role, SME, or lateral hire.\n"
-            f"- is_domain_match (bool): true if this role genuinely matches one of the target domains ({roles_str}). false if non-technical, sales, telecalling, customer support, or off-domain.\n"
+            f"- is_domain_match (bool): true if this role genuinely matches one of the target domains ({roles_str}). Judge by the duties and configured targets. Technical and non-technical roles are eligible when in scope.\n"
             "- fit_score (float 1-10): rate match against entry-level target role.\n"
             "- reason (str): short 1-sentence explanation.\n\n"
             "Respond ONLY with a valid JSON object matching this schema:\n"
@@ -208,6 +215,14 @@ class AIGatekeeper:
                     keep_indices.append(idx)
                 else:
                     dropped_count += 1
+                    failures = []
+                    if not is_fresher:
+                        failures.append("fresher ineligible")
+                    if not is_domain:
+                        failures.append("role mismatch")
+                    if score < self.min_fit_score:
+                        failures.append(f"fit {score:g} below {self.min_fit_score:g}")
+                    self.last_rejections[idx] = "AI: " + ", ".join(failures)
 
             self.last_dropped_count = dropped_count
             retained_df = df.loc[keep_indices].copy()
