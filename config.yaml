@@ -21,9 +21,11 @@ search:
   
   # LinkedIn and optional employer feeds. Naukri has a separate window below.
   hours_old: 24
+  linkedin_delay_seconds: 8       # Between role searches
+  linkedin_cooldown_seconds: 60   # Minimum pause after HTTP 429
   
-  # Target number of jobs to fetch per title via JobSpy (kept at 12 to prevent LinkedIn 429 rate limits)
-  results_wanted_per_role: 12
+  # Target number of jobs to fetch per title via JobSpy (Balanced uses 10 to reduce pagination)
+  results_wanted_per_role: 10
   
   # Platforms to search across: linkedin, indeed
   platforms:
@@ -51,7 +53,7 @@ modes:
     detail_limit_per_role: 4
     deep_scrape: true
     timeout: 60
-    jobspy_results: 12
+    jobspy_results: 10
     description: "Check up to 4 distinct Naukri pages per role"
 
   exhaustive:
@@ -83,8 +85,8 @@ firecrawl:
 ai_gatekeeper:
   enabled: true
   provider: "openrouter"
-  model: "nvidia/nemotron-3-ultra-550b-a55b:free"
-  fallback_model: "openrouter/free"
+  model: "openrouter/free"
+  fallback_model: ""  # Optional alternate route if the primary fails
   min_fit_score: 6.0
 
 # Skill Extraction & Highlighting

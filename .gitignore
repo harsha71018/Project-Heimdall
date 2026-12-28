@@ -54,6 +54,7 @@ applications*.json
 # Personal resume exports — never publish (contain contact details)
 *.html
 heimdall.lock
+.linkedin_retry_at
 heimdall_bug_repro.py
 PROJECT_HEIMDALL_ANALYSIS.md
 *_backup.*

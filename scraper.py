@@ -3,6 +3,9 @@ import re
 import json
 import time
 import tempfile
+from pathlib import Path
+import math
+from email.utils import parsedate_to_datetime
 import requests
 import pandas as pd
 from datetime import datetime, timedelta
@@ -14,9 +17,11 @@ from extractor import JobRequirementExtractor
 from url_utils import canonicalize_job_url, IDENTITY_QUERY_PARAMS
 from ledger_utils import backup_identity_migration
 from portals import GREENHOUSE_PAGES, collect_portals
-from naukri import (clean_listing, header_fields, posted_age, page_evidence,
-                    verification_hints, without_display_range)
+from naukri import (InvalidPostingPage, clean_listing, explicit_city, header_fields,
+                    page_evidence, posted_age, validate_detail_page, verification_hints,
+                    without_display_range)
 from posting_audit import PostingAudit
+from experience_history import combine, posting_key, recent_requirements, review_reason
 
 # Load environment variables (.env)
 load_dotenv()
@@ -45,7 +50,8 @@ class MultiPlatformJobScraper:
     KNOWN_CITIES = {
         'hyderabad', 'secunderabad', 'bengaluru', 'bangalore', 'pune',
         'mumbai', 'delhi', 'gurugram', 'gurgaon', 'noida', 'chennai',
-        'kolkata', 'ahmedabad', 'india', 'remote', 'hybrid'
+        'kolkata', 'ahmedabad', 'mohali', 'chandigarh', 'kochi', 'indore',
+        'jaipur', 'coimbatore', 'visakhapatnam', 'bhubaneswar', 'india', 'remote', 'hybrid'
     }
 
     ROLE_KEYWORDS = {
@@ -102,6 +108,12 @@ class MultiPlatformJobScraper:
         self.extractor = JobRequirementExtractor(self.target_skills)
         self.firecrawl_api_key = os.getenv("FIRECRAWL_API_KEY", "").strip()
         self.active_mode = active_mode
+        self.linkedin_delay = self.config.get("linkedin_delay_seconds", 8)
+        self.linkedin_cooldown = self.config.get("linkedin_cooldown_seconds", 60)
+        # The CLI sets a shared, timestamp-only marker under the process run lock.
+        self.experience_history = {}
+        self.cooldown_file = None
+        self._retry_at = 0
 
         # Selected mode parameters
         mode_settings = self.modes_config.get(self.active_mode, {})
@@ -125,6 +137,7 @@ class MultiPlatformJobScraper:
             "fc_unique_ids": 0,
             "fc_detail_attempts": 0,
             "fc_detail_errors": 0,
+            "fc_identity_mismatches": 0,
             "fc_verification_attempts": 0,
             "dropped_invalid_company": 0,
             "dropped_location_naukri": 0,
@@ -138,6 +151,7 @@ class MultiPlatformJobScraper:
             "jobspy_retained": 0,
             "jobspy_retained_pre_ai": 0,
             "jobspy_errors": 0,
+            "linkedin_rate_limits": 0,
             "jobspy_queries_attempted": 0,
             "jobspy_queries_successful": 0,
             "jobspy_queries_partial": 0,
@@ -257,6 +271,47 @@ class MultiPlatformJobScraper:
 
         return None
 
+    def _linkedin_throttled(self, error):
+        """Respect a 429 even if JobSpy returned valid rows before the error."""
+        response = getattr(error, "response", None)
+        code = getattr(response, "status_code", None)
+        if code != 429 and not re.search(r"\b429\b|too many requests|rate[ -]?limit", str(error), re.I):
+            return
+        now = time.time()
+        seconds = self.linkedin_cooldown
+        retry = getattr(response, "headers", {}).get("Retry-After", "")
+        if retry:
+            try:
+                delay = int(retry) if str(retry).isdigit() else parsedate_to_datetime(retry).timestamp() - now
+                seconds = max(seconds, math.ceil(delay))
+            except (TypeError, ValueError, OverflowError, OSError):
+                pass
+        self.last_run_stats["linkedin_rate_limits"] += 1
+        self._retry_at = max(self._retry_at, math.ceil(now + seconds))
+        print(f"   [!] LinkedIn rate limit. Waiting at least {seconds}s before another query.")
+        if self.cooldown_file:
+            try:
+                self.cooldown_file.write_text(str(self._retry_at), encoding="ascii")
+            except OSError:
+                print("   [!] LinkedIn cooldown will only apply in this process.")
+
+    def _wait_for_jobspy(self, first, linkedin):
+        if not linkedin:
+            if not first:
+                time.sleep(2)
+            return
+        if first and self.cooldown_file:
+            try:
+                saved = int(self.cooldown_file.read_text(encoding="ascii"))
+                if 0 < saved <= time.time() + 86400:
+                    self._retry_at = max(self._retry_at, saved)
+            except (OSError, ValueError):
+                pass
+        wait = max(0 if first else self.linkedin_delay, math.ceil(self._retry_at - time.time()))
+        if wait:
+            print(f"   [*] Pausing {wait}s before the next LinkedIn query.")
+            time.sleep(wait)
+
     def scrape_all_roles(self) -> pd.DataFrame:
         """
         Aggregates direct job postings from employer feeds, Firecrawl and JobSpy,
@@ -268,7 +323,7 @@ class MultiPlatformJobScraper:
         mode_settings = self.modes_config.get(self.active_mode, {})
         results_wanted = int(mode_settings.get(
             "jobspy_results",
-            self.config.get("results_wanted_per_role", 12)
+            self.config.get("results_wanted_per_role", 10 if self.active_mode == "balanced" else 12)
         ))
         hours_old = self.config.get("hours_old", 24)
         country_indeed = self.config.get("indeed_country", "india")
@@ -283,6 +338,10 @@ class MultiPlatformJobScraper:
         # Reset candidate, retention, and funnel counters at the start of each run
         self.last_run_stats = dict.fromkeys(self.last_run_stats, 0)
         self.audit = PostingAudit()
+        folder = self.output_config.get("audit_dir")
+        if folder is None:
+            folder = Path(self.output_config.get("run_log_file", "run_log.csv")).parent / "audits"
+        self.experience_history = recent_requirements(folder, datetime.now())
         all_results = []
         if self.config.get("direct_portals", False):
             print("\n[*] Checking direct employer feeds...")
@@ -316,7 +375,9 @@ class MultiPlatformJobScraper:
         jobspy_titles = [] if self.portal_only else job_titles
         if jobspy_titles:
             print(f"\n[*] [JobSpy Engine] Querying direct feeds ({', '.join(platforms)})...")
+        linkedin = any(str(p).lower() == "linkedin" for p in platforms)
         for idx, title in enumerate(jobspy_titles):
+            self._wait_for_jobspy(idx == 0, linkedin)
             print(f"[*] [Scraping] Searching for '{title}' in '{location}' across {platforms}...")
             try:
                 self.last_run_stats["queries_attempted"] += 1
@@ -340,6 +401,8 @@ class MultiPlatformJobScraper:
                 if platform_errors:
                     self.last_run_stats["jobspy_errors"] += len(platform_errors)
                     for err_platform, err_msg in platform_errors.items():
+                        if linkedin and str(err_platform).lower() == "linkedin":
+                            self._linkedin_throttled(err_msg)
                         print(f"   [!] JobSpy platform error on '{err_platform}' for '{title}': {err_msg}")
 
                 # 2. Check whether at least one requested platform completed.
@@ -386,11 +449,9 @@ class MultiPlatformJobScraper:
 
             except Exception as e:
                 self.last_run_stats["jobspy_errors"] += 1
+                if linkedin:
+                    self._linkedin_throttled(e)
                 print(f"   [!] Warning: Error while scraping '{title}': {str(e)}")
-                continue
-
-            if idx < len(job_titles) - 1:
-                time.sleep(2)
 
         if not all_results:
             print("[!] No job results collected from any platform.")
@@ -399,8 +460,8 @@ class MultiPlatformJobScraper:
         combined_df = pd.concat(all_results, ignore_index=True)
 
         # Deduplicate based on canonical URL and cross-platform company/title/location
-        print(f"\n[*] Total raw direct jobs collected: {len(combined_df)}")
-        # Reject closed/stale/ineligible variants before collapsing equivalent leads.
+        print(f"\n[*] Direct job rows entering local filters: {len(combined_df)}")
+        # Merge requirements across live copies before enforcing the experience ceiling.
         enriched_df = self._deduplicate_jobs(self._enrich_jobs(combined_df))
         self.audit.kept(enriched_df)
         if "lead_status" in enriched_df:
@@ -408,8 +469,7 @@ class MultiPlatformJobScraper:
             enriched_df = enriched_df.sort_values(
                 "lead_status", key=lambda s: s.str.contains("SEEN"), kind="stable"
             ).reset_index(drop=True)
-        print(f"[*] Total unique verified jobs after deduplication: {len(enriched_df)}")
-        print(f"[*] Final candidates within experience ceiling (<= {self.max_experience_years} YOE): {len(enriched_df)}")
+        print(f"[*] Candidates after filtering and deduplication: {len(enriched_df)}")
 
         # Record exact per-engine retention statistics
         if "_source_engine" in enriched_df.columns:
@@ -555,6 +615,8 @@ class MultiPlatformJobScraper:
                 role, company = self._extract_clean_metadata(title_raw, url, "Naukri")
                 _, _, city = header_fields(desc)
                 confirmed_loc = self._extract_location_from_metadata(url, city or title_raw, default_loc=location)
+                if confirmed_loc == "Location unconfirmed" and city:
+                    confirmed_loc = explicit_city(city) or confirmed_loc
 
                 rows.append({
                     "company": company,
@@ -606,6 +668,7 @@ class MultiPlatformJobScraper:
                 raise ValueError(f"no usable page (status {status})")
             if re.search(r"(?im)^\s*#?\s*(?:access denied|verify you are human|just a moment\b)", markdown):
                 raise ValueError("access challenge")
+            validate_detail_page(url, meta, markdown)
             self.last_run_stats["fc_markdown_hits"] += 1
             return markdown.strip()
         except (requests.RequestException, ValueError) as exc:
@@ -701,13 +764,22 @@ class MultiPlatformJobScraper:
                     verification_left -= 1
                     self.last_run_stats["fc_verification_attempts"] += 1
                 kind = "Verification" if verify else "Standard"
-                page = self._fetch_naukri_page(url)
+                try:
+                    page = self._fetch_naukri_page(url)
+                except InvalidPostingPage as exc:
+                    self.last_run_stats["fc_identity_mismatches"] += 1
+                    self.audit.update(index, page_check=f"{kind} rejected", evidence=str(exc))
+                    self.audit.reject(index, f"Invalid Naukri page: {exc}")
+                    print(f"   [!] Skipping mismatched Naukri page: {exc}")
+                    continue
                 self.audit.update(index, page_check=kind if page else f"{kind} failed")
                 if page:
                     page_title, company, cities = header_fields(page)
                     if cities:
                         actual = self._extract_location_from_metadata("", cities, location)
-                        if actual != "Location unconfirmed":
+                        if actual == "Location unconfirmed":
+                            actual = explicit_city(cities)
+                        if actual:
                             row["location"] = actual
                     if page_title:
                         row["title"] = page_title
@@ -971,6 +1043,12 @@ class MultiPlatformJobScraper:
                 while end_idx > start_idx and (tokens[end_idx-1] in self.KNOWN_CITIES or tokens[end_idx-1] in ['hiring', 'opening', 'job', 'jobs']):
                     end_idx -= 1
 
+                # Some titles end in a city repeated after the company in the URL.
+                # Only strip it when both the displayed suffix and the slug agree.
+                suffix = raw_title.rsplit(" - ", 1)[-1].strip().lower()
+                if (start_idx + 1 < end_idx and suffix in self.KNOWN_CITIES
+                        and tokens[start_idx] == suffix and suffix in tokens[end_idx:]):
+                    start_idx += 1
                 company_tokens = tokens[start_idx:end_idx]
                 deduped_tokens = []
                 for t in company_tokens:
@@ -1078,6 +1156,10 @@ class MultiPlatformJobScraper:
         if not exp_str or exp_str in ["Not Specified", "General Requirements"]:
             return True
 
+        if ";" in exp_str:
+            # A years entry on one copy must not hide a second minimum in months.
+            return all(self._within_ceiling(part.strip(), max_years, max_upper_years)
+                       for part in exp_str.split(";"))
         remaining = exp_str.lower()
         min_years_found: List[float] = []
 
@@ -1214,6 +1296,14 @@ class MultiPlatformJobScraper:
             return df
 
         work_df = df.copy()
+        # Prefer a usable description over a blank duplicate, regardless of query order.
+        if "review_reason" in work_df:
+            work_df = work_df.sort_values("review_reason", key=lambda col: col.ne(""), kind="stable")
+        if "_posting_key" in work_df:
+            duplicate = work_df["_posting_key"].ne("") & work_df["_posting_key"].duplicated()
+            for index in work_df.loc[duplicate].get("_audit_id", []):
+                self.audit.reject(index, "Duplicate posting ID or URL")
+            work_df = work_df.loc[~duplicate].drop(columns=["_posting_key"])
         work_df["_canon_url"] = work_df.apply(self._resolve_row_canonical_url, axis=1)
 
         # Stage 1: Deduplicate rows sharing the exact same non-empty canonical URL
@@ -1284,6 +1374,9 @@ class MultiPlatformJobScraper:
         - Cross-run freshness tracker (🟢 NEW vs ⚪ SEEN) via canonicalize_job_url()
         """
         enriched_rows = []
+        candidates = []
+        max_upper = self.config.get("max_range_ceiling_years", 3.0 if self.max_experience_years <= 2 else None)
+        observations = {}
         now = datetime.now()
         today = now.date()
 
@@ -1291,7 +1384,7 @@ class MultiPlatformJobScraper:
             job_dict = row.to_dict()
             audit_id = job_dict.get("_audit_id")
             job_dict.pop("_search_style", None)
-            job_dict.pop("_search_title", None)
+            search_title = job_dict.pop("_search_title", None)
             page_age = job_dict.pop("_posted_age", None)
             # Mixed-source concatenation fills missing booleans with NaN (truthy).
             remote = job_dict.pop("_remote_verified", False) is True
@@ -1348,16 +1441,6 @@ class MultiPlatformJobScraper:
                     self.last_run_stats["unparseable_naukri_dates"] += 1
                     date_status = "unparseable"
 
-            # Amendment 1 Gate: Drop senior/lead/management roles before slug/ceiling checks
-            if self.max_experience_years <= 2 and self._is_senior_title(
-                str(job_dict.get("title", "")),
-                final_url_str,
-                company=str(job_dict.get("company", ""))
-            ):
-                self.last_run_stats["dropped_senior_title"] += 1
-                self.audit.reject(audit_id, f"Senior or excluded title: {job_dict.get('title', '')}")
-                continue
-
             # Drop jobs that are already closed or no longer accepting applications
             desc_text = str(job_dict.get("description", ""))
             title_text = str(job_dict.get("title", ""))
@@ -1369,7 +1452,6 @@ class MultiPlatformJobScraper:
 
             # Preserve description requirements even when the URL advertises a lower range
             slug_exp = self._extract_naukri_slug_experience(final_url_str)
-            max_upper = self.config.get("max_range_ceiling_years", 3.0 if self.max_experience_years <= 2 else None)
             verified_wide = bool(entry and slug_exp and re.fullmatch(r"0 - [1-5] Years", slug_exp)
                                  and not self._within_ceiling(slug_exp, self.max_experience_years, max_upper))
             if verified_wide:
@@ -1381,22 +1463,21 @@ class MultiPlatformJobScraper:
             evidence = [body_exp] if body_exp != "Not Specified" else []
             if slug_exp and not verified_wide and slug_exp not in evidence:
                 evidence.append(slug_exp)
-            final_exp = "; ".join(evidence) or "Not Specified"
+            key = posting_key(job_dict.get("site"), job_dict.get("id"), final_url_str)
+            job_dict["_posting_key"] = key
+            if key:
+                observations.setdefault(key, []).extend(evidence)
             job_dict["experience_evidence"] = extracted_info["experience_evidence"] + ([f"URL range: {slug_exp}"] if slug_exp else [])
-
-            # Finding 1 Gate: Drop if minimum experience requirement exceeds ceiling or upper range exceeds ceiling
             job_dict["experience_conflict"] = bool(slug_exp and body_exp != "Not Specified" and
                 self._within_ceiling(body_exp, self.max_experience_years, max_upper) !=
                 self._within_ceiling(slug_exp, self.max_experience_years, max_upper))
-            if not self._within_ceiling(final_exp, max_years=self.max_experience_years, max_upper_years=max_upper):
-                self.last_run_stats["dropped_experience_ceiling"] += 1
-                self.audit.reject(audit_id, f"Experience outside limits (min <= {self.max_experience_years}, "
-                                  f"upper <= {max_upper}): {final_exp}")
-                continue
+            description = self.extractor._safe_str(job_dict.get("description"))
+            label = self.extractor._safe_str(search_title) or self.extractor._safe_str(job_dict.get("title"))
+            job_dict["review_reason"] = review_reason(description, label, combine([body_exp]))
             if verified_wide:
                 job_dict["experience_evidence"].append(f"Page confirms: {entry}")
                 job_dict["experience_conflict"] = False
-                final_exp = f"Fresher eligible (listed {slug_exp})"
+                job_dict["extracted_experience"] = f"Fresher eligible (listed {slug_exp})"
 
             # Feature 2: Cross-run freshness tagging using canonical URL
             norm_url = canonicalize_job_url(final_url_str)
@@ -1407,9 +1488,8 @@ class MultiPlatformJobScraper:
 
             job_dict["lead_status"] = lead_status
             job_dict["extracted_skills"] = extracted_info["skills"]
-            job_dict["extracted_experience"] = final_exp
             mode = extracted_info["work_mode"]
-            location = self.extractor._safe_str(row.get("location"))
+            location = self.extractor._safe_str(job_dict.get("location"))
             if remote:
                 mode = "Remote" if not location or location == "Location unconfirmed" else f"Remote ({location} office)"
                 job_dict["location"] = mode
@@ -1420,7 +1500,7 @@ class MultiPlatformJobScraper:
             job_dict["work_mode"] = mode
             job_dict["final_apply_url"] = final_url_str
 
-            date_val = row.get("date_posted")
+            date_val = job_dict.get("date_posted")
             if pd.notna(date_val) and str(date_val).strip() not in ["", "Recent"]:
                 job_dict["formatted_date"] = str(date_val)
             elif naukri_date:
@@ -1430,6 +1510,50 @@ class MultiPlatformJobScraper:
             else:
                 job_dict["formatted_date"] = "Recent"
 
+            candidates.append((job_dict, evidence))
+
+        # Collect mandatory requirements before discarding any ineligible copy.
+        for job_dict, evidence in candidates:
+            audit_id = job_dict.get("_audit_id")
+            key = job_dict["_posting_key"]
+            current = combine(observations.get(key, evidence))
+            previous = self.experience_history.get(key)
+            final_exp = current or "Not Specified"
+            description = self.extractor._safe_str(job_dict.get("description"))
+            if current and current != combine(evidence):
+                job_dict["experience_evidence"].append(f"Same posting: {current}")
+            if previous:
+                timestamp, past = previous
+                self.audit.update(audit_id, previous_experience=past,
+                                  experience_recorded_at=timestamp.isoformat(timespec="seconds"))
+                if not current:
+                    final_exp = past
+                    job_dict["experience_evidence"].append(f"Earlier posting ({timestamp.date()}): {past}")
+                elif (not self._within_ceiling(past, self.max_experience_years, max_upper)
+                      and self._within_ceiling(current, self.max_experience_years, max_upper)):
+                    job_dict["review_reason"] = f"Conflicting experience. Earlier requirement on {timestamp.date()}: {past}"
+            self.audit.update(audit_id, experience_observed=current, description_length=len(description))
+            # An excluded title can still carry a minimum missing from another copy.
+            if self.max_experience_years <= 2 and self._is_senior_title(
+                str(job_dict.get("title", "")),
+                job_dict['final_apply_url'],
+                company=str(job_dict.get("company", ""))
+            ):
+                self.last_run_stats["dropped_senior_title"] += 1
+                self.audit.reject(audit_id, f"Senior or excluded title: {job_dict.get('title', '')}")
+                continue
+
+            if not self._within_ceiling(final_exp, max_years=self.max_experience_years, max_upper_years=max_upper):
+                self.last_run_stats["dropped_experience_ceiling"] += 1
+                self.audit.reject(audit_id, f"Experience outside limits (min <= {self.max_experience_years}, "
+                                  f"upper <= {max_upper}): {final_exp}")
+                continue
+            if job_dict["review_reason"]:
+                if job_dict["extracted_skills"] == "General Technical Skills":
+                    job_dict["extracted_skills"] = "Not verified"
+                if job_dict["work_mode"].startswith("On-site"):
+                    job_dict["work_mode"] = self.extractor._safe_str(job_dict.get("location")) or "Location unconfirmed"
+            job_dict.setdefault("extracted_experience", final_exp)
             enriched_rows.append(job_dict)
 
         return pd.DataFrame(enriched_rows)

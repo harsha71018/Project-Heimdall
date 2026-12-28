@@ -31,6 +31,7 @@ class ExcelDashboardGenerator:
     """
 
     APPLIED_TAB_NAME = "Applied & In Progress"
+    REVIEW_TAB_NAME = "Manual Review"
 
     def __init__(self, config: Dict[str, Any]):
         self.experience_ceiling = config.get("search", {}).get("max_experience_years", 2)
@@ -445,8 +446,9 @@ class ExcelDashboardGenerator:
                 else:
                     sheets_to_read.append(wb.active)
 
-                if self.APPLIED_TAB_NAME in wb.sheetnames:
-                    sheets_to_read.append(wb[self.APPLIED_TAB_NAME])
+                for tab in (self.REVIEW_TAB_NAME, self.APPLIED_TAB_NAME):
+                    if tab in wb.sheetnames and wb[tab] not in sheets_to_read:
+                        sheets_to_read.append(wb[tab])
 
                 baseline = {k: dict(v) for k, v in ledger.items()}
 
@@ -480,13 +482,15 @@ class ExcelDashboardGenerator:
 
         return ledger
 
-    def generate(self, jobs_df: pd.DataFrame, output_path: str = None, run_stats: dict = None) -> str:
+    def generate(self, jobs_df: pd.DataFrame, output_path: str = None, run_stats: dict = None,
+                 *, manual_review: pd.DataFrame | None = None) -> str:
         """
         Creates and styles the Excel spreadsheet from the enriched DataFrame.
         Produces:
           - Tab 1: Active Job Leads (today's scraped leads with status/notes carried over)
-          - Tab 2: Applied & In Progress (permanent tracker of all active applications in applications.json)
-          - Tab 3: Run Summary (detailed funnel audit statistics)
+          - Manual Review for incomplete postings, when needed
+          - Applied & In Progress (permanent tracker of all active applications in applications.json)
+          - Run Summary (detailed funnel audit statistics)
           - Dual outputs: timestamped archive in leads/ and stable Tracker_Latest.xlsx in root.
         """
         save_stable = False
@@ -503,9 +507,8 @@ class ExcelDashboardGenerator:
 
         wb = openpyxl.Workbook()
         try:
-            ws = wb.active
-            ws.title = self.sheet_name
-            ws.views.sheetView[0].showGridLines = True
+            wb.active.title = self.sheet_name
+            review_count = 0 if manual_review is None else len(manual_review)
 
             headers = [
                 "Sl. No",
@@ -521,7 +524,6 @@ class ExcelDashboardGenerator:
                 "Application Status",
                 "Referral / Notes"
             ]
-            ws.append(headers)
 
             # Pre-allocated Theme Colors, Fonts & Alignments
             header_fill = PatternFill(start_color="0F172A", end_color="0F172A", fill_type="solid")
@@ -557,152 +559,173 @@ class ExcelDashboardGenerator:
                 bottom=Side(style='thin', color='E2E8F0')
             )
 
-            # Style Header Row for Tab 1
-            ws.row_dimensions[1].height = 28
-            for col_idx in range(1, len(headers) + 1):
-                cell = ws.cell(row=1, column=col_idx)
-                cell.fill = header_fill
-                cell.font = header_font
-                cell.alignment = align_header
-                cell.border = thin_border
-
             ledger_metadata_updated = False
+            status_list_str = f'"{",".join(self.status_options)}"'
 
-            if jobs_df is None or jobs_df.empty:
-                ws.append([
-                    1, "N/A", "N/A", "No Jobs Found",
-                    "Try adjusting search query or location",
-                    "-", "-", "-", "-", "No Link", "Not Applied", ""
-                ])
-            else:
-                for row_num, (_, row) in enumerate(jobs_df.iterrows(), 1):
-                    row_idx = ws.max_row + 1
-                    ws.row_dimensions[row_idx].height = 24
+            def write_leads(ws, frame, *, review=False):
+                nonlocal ledger_metadata_updated
+                sheet_headers = headers + ["AI fit / 10", "Review reason" if review else "AI explanation"]
+                ws.append(sheet_headers)
+                ws.views.sheetView[0].showGridLines = True
+                # The two lead sheets share the exact same editable status/notes layout.
+                ws.row_dimensions[1].height = 28
+                for col_idx in range(1, len(sheet_headers) + 1):
+                    cell = ws.cell(row=1, column=col_idx)
+                    cell.fill = header_fill
+                    cell.font = header_font
+                    cell.alignment = align_header
+                    cell.border = thin_border
 
-                    is_even = (row_idx % 2 == 0)
-                    current_fill = row_alt_fill if is_even else row_white_fill
-
-                    lead_status = str(row.get("lead_status", "🟢 NEW"))
-                    date_posted = str(row.get("formatted_date", "Recent"))
-                    company_raw = str(row.get("company", "Hiring Company"))
-                    title_raw = str(row.get("title", "Job Role"))
-                    skills_raw = str(row.get("extracted_skills", "General Technical Skills"))
-                    exp_raw = str(row.get("extracted_experience", "Not Specified"))
-                    work_mode_raw = str(row.get("work_mode", row.get("location", "Hyderabad, India")))
-                    platform_raw = str(row.get("site", "Web")).capitalize()
-                    apply_url = str(row.get("final_apply_url", "")).strip()
-
-                    # Memory lookup: check canonical URL or company::title in applications_ledger
-                    norm_url = canonicalize_job_url(apply_url) if apply_url else ""
-                    fallback_key = f"{company_raw.strip().lower()}::{title_raw.strip().lower()}"
-                    matched_key = (
-                        norm_url if (norm_url and norm_url in self.applications_ledger)
-                        else (fallback_key if fallback_key in self.applications_ledger else None)
-                    )
-                    saved_entry = self.applications_ledger.get(matched_key) if matched_key else None
-
-                    if saved_entry:
-                        status_val = saved_entry.get("status", "Not Applied")
-                        notes_val = saved_entry.get("notes", "")
-                        # Backfill metadata in ledger if missing
-                        if not saved_entry.get("company") or not saved_entry.get("url"):
-                            saved_entry["company"] = company_raw
-                            saved_entry["title"] = title_raw
-                            saved_entry["location"] = work_mode_raw
-                            saved_entry["platform"] = platform_raw
-                            saved_entry["url"] = apply_url
-                            ledger_metadata_updated = True
-                    else:
-                        status_val = "Not Applied"
-                        notes_val = ""
-
-                    stamp_rows.append([
-                        self._stamp_key(apply_url, company_raw, title_raw),
-                        status_val, notes_val
+                if frame is None or frame.empty:
+                    ws.append([
+                        1, "N/A", "N/A", "No Jobs Found",
+                        f"See Manual Review ({review_count})" if review_count else "Try adjusting search query or location",
+                        "-", "-", "-", "-", "No Link", "Not Applied", ""
                     ])
+                else:
+                    for row_num, (_, row) in enumerate(frame.iterrows(), 1):
+                        row_idx = ws.max_row + 1
+                        ws.row_dimensions[row_idx].height = 24
 
-                    c1 = ws.cell(row=row_idx, column=1, value=row_num)
-                    c2 = ws.cell(row=row_idx, column=2, value=self._sanitize_cell_value(lead_status))
-                    c3 = ws.cell(row=row_idx, column=3, value=self._sanitize_cell_value(date_posted))
-                    c4 = ws.cell(row=row_idx, column=4, value=self._sanitize_cell_value(company_raw))
-                    c5 = ws.cell(row=row_idx, column=5, value=self._sanitize_cell_value(title_raw))
-                    c6 = ws.cell(row=row_idx, column=6, value=self._sanitize_cell_value(skills_raw))
-                    c7 = ws.cell(row=row_idx, column=7, value=self._sanitize_cell_value(exp_raw))
-                    c8 = ws.cell(row=row_idx, column=8, value=self._sanitize_cell_value(work_mode_raw))
-                    c9 = ws.cell(row=row_idx, column=9, value=self._sanitize_cell_value(platform_raw))
-                    c10 = ws.cell(row=row_idx, column=10)
-                    c11 = ws.cell(row=row_idx, column=11, value=self._sanitize_cell_value(status_val))
-                    c12 = ws.cell(row=row_idx, column=12, value=self._sanitize_cell_value(notes_val))
+                        is_even = (row_idx % 2 == 0)
+                        current_fill = row_alt_fill if is_even else row_white_fill
 
-                    for c in [c1, c2, c3, c4, c5, c6, c7, c8, c9, c11, c12]:
-                        c.fill = current_fill
-                        c.border = thin_border
-                        c.alignment = align_left
+                        lead_status = str(row.get("lead_status", "🟢 NEW"))
+                        date_posted = str(row.get("formatted_date", "Recent"))
+                        company_raw = str(row.get("company", "Hiring Company"))
+                        title_raw = str(row.get("title", "Job Role"))
+                        skills_raw = str(row.get("extracted_skills", "General Technical Skills"))
+                        exp_raw = str(row.get("extracted_experience", "Not Specified"))
+                        work_mode_raw = str(row.get("work_mode", row.get("location", "Hyderabad, India")))
+                        platform_raw = str(row.get("site", "Web")).capitalize()
+                        apply_url = str(row.get("final_apply_url", "")).strip()
 
-                    c1.alignment = align_center
-                    c2.font = new_lead_font if "NEW" in lead_status else seen_lead_font
-                    c2.alignment = align_center
-                    c3.alignment = align_center
-                    c4.font = company_font
-                    c5.font = standard_font
-                    c6.font = skill_font
-                    c7.alignment = align_center
-                    # Keep the verified experience range and hiring office visible.
-                    if len(exp_raw) > 22 or len(work_mode_raw) > 22:
-                        ws.row_dimensions[row_idx].height = 48
-                        c3.alignment = c7.alignment = wrap_center
-                        c4.alignment = c5.alignment = c6.alignment = c8.alignment = wrap_left
-                    c9.alignment = align_center
-                    c11.alignment = align_center
-                    c11.font = (
-                        ignored_font if status_val == "Ignored"
-                        else closed_font if status_val == "Not Accepting Applications"
-                        else applied_font if (status_val and status_val != "Not Applied")
-                        else standard_font
+                        # Memory lookup: check canonical URL or company::title in applications_ledger
+                        norm_url = canonicalize_job_url(apply_url) if apply_url else ""
+                        fallback_key = f"{company_raw.strip().lower()}::{title_raw.strip().lower()}"
+                        matched_key = (
+                            norm_url if (norm_url and norm_url in self.applications_ledger)
+                            else (fallback_key if fallback_key in self.applications_ledger else None)
+                        )
+                        saved_entry = self.applications_ledger.get(matched_key) if matched_key else None
+
+                        if saved_entry:
+                            status_val = saved_entry.get("status", "Not Applied")
+                            notes_val = saved_entry.get("notes", "")
+                            # Backfill metadata in ledger if missing
+                            if not saved_entry.get("company") or not saved_entry.get("url"):
+                                saved_entry["company"] = company_raw
+                                saved_entry["title"] = title_raw
+                                saved_entry["location"] = work_mode_raw
+                                saved_entry["platform"] = platform_raw
+                                saved_entry["url"] = apply_url
+                                ledger_metadata_updated = True
+                        else:
+                            status_val = "Not Applied"
+                            notes_val = ""
+
+                        stamp_rows.append([
+                            self._stamp_key(apply_url, company_raw, title_raw),
+                            status_val, notes_val
+                        ])
+
+                        c1 = ws.cell(row=row_idx, column=1, value=row_num)
+                        c2 = ws.cell(row=row_idx, column=2, value=self._sanitize_cell_value(lead_status))
+                        c3 = ws.cell(row=row_idx, column=3, value=self._sanitize_cell_value(date_posted))
+                        c4 = ws.cell(row=row_idx, column=4, value=self._sanitize_cell_value(company_raw))
+                        c5 = ws.cell(row=row_idx, column=5, value=self._sanitize_cell_value(title_raw))
+                        c6 = ws.cell(row=row_idx, column=6, value=self._sanitize_cell_value(skills_raw))
+                        c7 = ws.cell(row=row_idx, column=7, value=self._sanitize_cell_value(exp_raw))
+                        c8 = ws.cell(row=row_idx, column=8, value=self._sanitize_cell_value(work_mode_raw))
+                        c9 = ws.cell(row=row_idx, column=9, value=self._sanitize_cell_value(platform_raw))
+                        c10 = ws.cell(row=row_idx, column=10)
+                        c11 = ws.cell(row=row_idx, column=11, value=self._sanitize_cell_value(status_val))
+                        c12 = ws.cell(row=row_idx, column=12, value=self._sanitize_cell_value(notes_val))
+                        score = row.get("ai_fit_score", "")
+                        c13 = ws.cell(row_idx, 13, value=float(score) if not review and pd.notna(score)
+                                      and isinstance(score, (int, float)) else "")
+                        explanation = row.get("review_reason" if review else "ai_explanation", "")
+                        c14 = ws.cell(row_idx, 14, value=self._sanitize_cell_value(explanation))
+
+                        for c in [c1, c2, c3, c4, c5, c6, c7, c8, c9, c11, c12, c13, c14]:
+                            c.fill = current_fill
+                            c.border = thin_border
+                            c.alignment = align_left
+
+                        c1.alignment = align_center
+                        if review:
+                            c2.value = "Check details"
+                            c2.font = Font(name="Segoe UI", size=10, color="92400E", bold=True)
+                        else:
+                            c2.font = new_lead_font if "NEW" in lead_status else seen_lead_font
+                        c2.alignment = align_center
+                        c3.alignment = align_center
+                        c4.font = company_font
+                        c5.font = standard_font
+                        c6.font = skill_font
+                        c7.alignment = c13.alignment = align_center
+                        c14.alignment = wrap_left
+                        if explanation:
+                            ws.row_dimensions[row_idx].height = max(48, 16 * (1 + len(str(explanation)) // 45))
+                            c4.alignment = c5.alignment = c6.alignment = c8.alignment = wrap_left
+                        # Keep the verified experience range and hiring office visible.
+                        if len(exp_raw) > 22 or len(work_mode_raw) > 22:
+                            ws.row_dimensions[row_idx].height = max(48, ws.row_dimensions[row_idx].height)
+                            c3.alignment = c7.alignment = wrap_center
+                            c4.alignment = c5.alignment = c6.alignment = c8.alignment = wrap_left
+                        c9.alignment = align_center
+                        c11.alignment = align_center
+                        c11.font = (
+                            ignored_font if status_val == "Ignored"
+                            else closed_font if status_val == "Not Accepting Applications"
+                            else applied_font if (status_val and status_val != "Not Applied")
+                            else standard_font
+                        )
+                        c12.font = standard_font
+
+                        # Native openpyxl Hyperlink
+                        c10.border = thin_border
+                        if apply_url and apply_url.lower().startswith(("http://", "https://")):
+                            c10.value = "Check listing" if review else "Apply Now"
+                            c10.hyperlink = apply_url
+                            c10.font = apply_btn_font
+                            c10.fill = apply_btn_fill
+                            c10.alignment = align_center
+                        else:
+                            c10.value = "Link Unavailable"
+                            c10.font = standard_font
+                            c10.fill = current_fill
+                            c10.alignment = align_center
+
+                # Add status validation to column K on both lead sheets.
+                if ws.max_row >= 2:
+                    status_dv = DataValidation(
+                        type="list",
+                        formula1=status_list_str,
+                        allow_blank=True,
+                        showErrorMessage=True
                     )
-                    c12.font = standard_font
+                    status_dv.error = "Please select a valid application status"
+                    status_dv.errorTitle = "Invalid Status"
+                    ws.add_data_validation(status_dv)
+                    status_dv.add(f"K2:K{ws.max_row}")
 
-                    # Native openpyxl Hyperlink
-                    c10.border = thin_border
-                    if apply_url and apply_url.lower().startswith(("http://", "https://")):
-                        c10.value = "Apply Now"
-                        c10.hyperlink = apply_url
-                        c10.font = apply_btn_font
-                        c10.fill = apply_btn_fill
-                        c10.alignment = align_center
-                    else:
-                        c10.value = "Link Unavailable"
-                        c10.font = standard_font
-                        c10.fill = current_fill
-                        c10.alignment = align_center
+                last_col_letter = get_column_letter(len(sheet_headers))
+                ws.auto_filter.ref = f"A1:{last_col_letter}{ws.max_row}"
+                ws.freeze_panes = "A2"
 
+                col_widths = {
+                    1: 8, 2: 15, 3: 14, 4: 26, 5: 34, 6: 35,
+                    7: 22, 8: 22, 9: 15, 10: 18, 11: 20, 12: 28, 13: 13, 14: 56
+                }
+                for col_idx, width in col_widths.items():
+                    ws.column_dimensions[get_column_letter(col_idx)].width = width
+
+            write_leads(wb.active, jobs_df)
+            if review_count:
+                write_leads(wb.create_sheet(self.REVIEW_TAB_NAME), manual_review, review=True)
             if ledger_metadata_updated:
                 self._atomic_save_applications(self.applications_ledger)
-
-            # Add Status Dropdown Data Validation (Column K on Tab 1)
-            status_list_str = f'"{",".join(self.status_options)}"'
-            if ws.max_row >= 2:
-                status_dv = DataValidation(
-                    type="list",
-                    formula1=status_list_str,
-                    allow_blank=True,
-                    showErrorMessage=True
-                )
-                status_dv.error = "Please select a valid application status"
-                status_dv.errorTitle = "Invalid Status"
-                ws.add_data_validation(status_dv)
-                status_dv.add(f"K2:K{ws.max_row}")
-
-            last_col_letter = get_column_letter(len(headers))
-            ws.auto_filter.ref = f"A1:{last_col_letter}{ws.max_row}"
-            ws.freeze_panes = "A2"
-
-            col_widths = {
-                1: 8, 2: 15, 3: 14, 4: 26, 5: 34, 6: 35,
-                7: 22, 8: 22, 9: 15, 10: 18, 11: 20, 12: 28
-            }
-            for col_idx, width in col_widths.items():
-                ws.column_dimensions[get_column_letter(col_idx)].width = width
 
             # -----------------------------------------------------------------
             # Build Tab 2: Applied & In Progress (Permanent Kanban View)
@@ -855,6 +878,7 @@ class ExcelDashboardGenerator:
                 ("Senior Roles Filtered", sr_dropped),
                 (f"Experience Ceiling Filtered (> {self.experience_ceiling} YOE)", ceil_dropped),
                 ("Closed / Expired Postings Filtered", stats.get("dropped_closed_job", 0)),
+                ("Manual Review (excluded from active)", review_count),
                 ("AI Gatekeeper Rejected (Tier-2)", stats.get("dropped_ai_gatekeeper", 0)),
                 ("Employer Listings Scanned", stats.get("portal_candidates", 0)),
                 ("Employer Leads Retained", stats.get("portal_retained", 0)),
@@ -864,6 +888,11 @@ class ExcelDashboardGenerator:
                 ("Naukri Window (hours)", stats.get("naukri_hours", "N/A")),
                 ("Naukri Search Strategy", stats.get("naukri_query_strategy", "N/A")),
                 ("Distinct Naukri Postings", stats.get("fc_unique_ids", 0)),
+                ("AI Status", stats.get("ai_status", "N/A")),
+                ("AI Route", stats.get("ai_route") or "N/A"),
+                ("AI Response Model", stats.get("ai_model") or "N/A"),
+                ("LinkedIn Rate Limits", stats.get("linkedin_rate_limits", 0)),
+                ("Naukri Invalid Pages", stats.get("fc_identity_mismatches", 0)),
                 ("Naukri Pages Read", stats.get("fc_markdown_hits", 0)),
                 ("Naukri Verification Attempts", stats.get("fc_verification_attempts", 0)),
                 ("Naukri City Mismatches", stats.get("dropped_location_naukri", 0)),
@@ -893,7 +922,7 @@ class ExcelDashboardGenerator:
                 c_v.alignment = align_center
 
             ws_summary.column_dimensions["A"].width = 40
-            ws_summary.column_dimensions["B"].width = 24
+            ws_summary.column_dimensions["B"].width = min(76, max(24, len(stats.get("ai_model") or "") + 5))
 
             # --- Hidden provenance stamp sheet -------------------------------
             # Records what generate() wrote into each row so the next run can

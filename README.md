@@ -1,4 +1,4 @@
-# 🛡️ Project Heimdall v1.5.0
+# 🛡️ Project Heimdall v1.5.1
 
 ![Python 3.10-3.13](https://img.shields.io/badge/Python-3.10%E2%80%933.13-blue?logo=python&logoColor=white)
 [![Tests](https://github.com/harsha71018/Project-Heimdall/actions/workflows/tests.yml/badge.svg)](https://github.com/harsha71018/Project-Heimdall/actions/workflows/tests.yml)
@@ -6,7 +6,7 @@
 
 Heimdall finds entry-level jobs and builds an Excel shortlist with links to the original postings. Track applications and notes across searches. The shared configuration targets four roles in Hyderabad, with a **24-hour LinkedIn window** and a **48-hour Naukri window**.
 
-**[What's new in v1.5.0](CHANGELOG.md#150---2026-12-27)** — Save private search profiles, include 14 optional employer boards, verify remote and fresher-friendly Naukri listings, and inspect a CSV showing why each posting was kept or rejected.
+**[What's new in v1.5.1](CHANGELOG.md#151---2026-12-28)** — Heimdall checks that Naukri returned the intended posting, pauses LinkedIn queries after rate limits, and records which AI model replied. Private profiles, 14 optional employer boards and per-posting CSV audits remain available.
 
 After installing dependencies, check your version and preview the active settings offline.
 
@@ -26,7 +26,7 @@ On Windows, use `run.bat --version` or `run.bat --dry-run`. Neither command sear
 - [Quick Start Guide (Windows, macOS, Linux)](#-quick-start-guide-for-you-or-a-friend)
 - [How to Customize for Your Own Role & City](#-how-to-customize-for-your-own-role--city)
 - [Scraping Modes & Credit Budgeting](#-scraping-modes--credit-budgeting)
-- [Understanding the Triple-Tab Excel Tracker](#-understanding-the-triple-tab-excel-tracker)
+- [Understanding the Excel Tracker](#-understanding-the-excel-tracker)
 - [Automating Daily Sweeps (Windows Task Scheduler & macOS Cron)](#-automating-daily-sweeps-windows-task-scheduler--macos-cron)
 - [Architecture & Tech Stack](#-architecture--file-reference)
 - [How to Share This Tool with Friends](#-how-to-share-this-tool-with-friends)
@@ -106,22 +106,23 @@ flowchart TD
      - The default upper limit is three years. A Naukri range starting at zero and ending at four or five years can qualify when the posting explicitly welcomes freshers. Mandatory experience requirements still apply. Ranges such as 2–5 and 0–7 remain excluded with the default settings.
      - **Closed-Job Pre-Filter**: Automatically drops postings where the description shows `"No longer accepting applications"` or `"Job has expired"`.
    - **Tier-2 AI Semantic Decision Gatekeeper**:
-     - Evaluates candidates in a single batch via OpenRouter's free tier (`nvidia/nemotron-3-ultra-550b-a55b:free` or `openrouter/free`).
+     - Evaluates candidates in a single batch via OpenRouter's free tier (`openrouter/free`).
      - Classifies genuine entry-level suitability (0–2 YOE) and domain relevance, rating fit from 1–10. Fails open gracefully if offline or no key is present.
 3. **Freshness Tracking**:
    - Remembers previously seen jobs in `seen_jobs.json` with a 45-day rolling retention window.
    - New listings are highlighted as **`🟢 NEW`** (Bold Green).
    - Repeated listings from earlier runs are tagged as **`⚪ SEEN`** (Slate Gray).
    - New leads appear first. LinkedIn and employer feeds default to 24 hours. Naukri defaults to 48 hours, using a calendar date range for discovery. An explicit age in a freshly fetched Naukri header takes precedence over the date encoded in the job ID. Without that age, Heimdall includes the cutoff date. Day-level dates are approximate. An unreadable date is flagged for review.
-4. **Interactive Triple-Tab Excel Output & Persistent Memory**:
+4. **Excel output and application history**:
    - Clickable native **"Apply Now"** buttons jump straight to the application page.
    - Application Status dropdowns with 10 options: `Not Applied`, `Applied`, `Referral Requested`, `Screening Call`, `Interviewing`, `Assessment`, `Rejected`, `Offer Received`, **`Ignored`** (slate-gray), and **`Not Accepting Applications`** (crimson).
    - **Persistent Memory**: Status and notes sync independently. Only conflicting edits to the same field use workbook modification time; previously consumed edits are not replayed when another field changes. Legacy unstamped workbooks retain their existing precedence rules.
    - **Stable Job Identity**: LinkedIn, Naukri, and Indeed URL variants share a native job ID while Apply Now keeps the original link. Existing ledger keys migrate automatically, with byte-preserving `.identity-*.bak` backups. Colliding application records remain recoverable in `_identity_conflicts`; field timestamps select the active values. Backups contain personal tracking data and remain gitignored.
    - **Run Ownership**: The operating system holds the run lock until exit, even beyond 30 minutes, and releases it after a crash. `heimdall.lock` normally remains on disk; its presence alone does not mean a run is active. An inaccessible lock blocks the run with exit code 2.
    - **Dual Output**: Generates both a timestamped archive in `leads/` (e.g. `leads/Job_Leads_2026-10-14_011000.xlsx`) and the stable desktop anchor `Tracker_Latest.xlsx`.
-   - **Tab 2: Applied & In Progress**: Permanent Kanban board tracking active applications across all past and future runs. Postings marked as `Ignored` or `Not Accepting Applications` are automatically excluded to keep your active pipeline clean.
-   - **Tab 3: Run Summary**: Full audit table displaying raw candidates, filter drops (including closed postings), and credit consumption.
+   - **Manual Review** appears when a posting has missing details or conflicting requirements. Check the original link before applying.
+   - **Applied & In Progress**: Permanent Kanban board tracking active applications across all past and future runs. Postings marked as `Ignored` or `Not Accepting Applications` are automatically excluded to keep your active pipeline clean.
+   - **Run Summary**: Full audit table displaying raw candidates, filter drops (including closed postings), and credit consumption.
    - **Posting audit** — Each run with candidates saves a CSV in `audits/` or `profiles/<name>/audits/`, even if every candidate is rejected. Naukri hits share one row per posting ID. JobSpy and employer feeds record individual results. Check `initial_checks`, `page_check`, `evidence`, `outcome` and `reasons` for the decision path, including AI rejections. These files are ignored by Git. They omit full descriptions and prompts.
    - **Protected Against File Locks**: If open in Excel, saves safely to `_Latest.xlsx` without crashing.
 
@@ -129,10 +130,10 @@ flowchart TD
 
 ## 🤝 How to Share This Tool with Friends
 
-Build a shareable archive from the local release tag. Git includes the committed files and leaves private profiles, keys and workbooks out.
+Build a shareable archive from your last local commit. Git includes the committed files and leaves private profiles, keys and workbooks out.
 
 ```bash
-git archive --format=zip --prefix=Project-Heimdall-v1.5.0/ -o Project-Heimdall-v1.5.0.zip v1.5.0
+git archive --format=zip --prefix=Project-Heimdall/ -o Project-Heimdall.zip HEAD
 ```
 
 When sharing this project or creating a custom package for a friend, follow these privacy rules:
@@ -184,7 +185,7 @@ Ensure Python 3.10+ (tested and verified up to Python 3.13) is installed.
 ### Step 2: Set Up API Keys (Optional but Recommended)
 1. In the project folder, make a copy of `.env.example` and rename it to `.env`.
 2. For Naukri, create a key at [Firecrawl](https://www.firecrawl.dev) and check your available credits.
-3. (Optional) Get a free API key from [OpenRouter.ai](https://openrouter.ai) to enable the Tier-2 AI Semantic Decision Gatekeeper using free models (`nvidia/nemotron-3-ultra-550b-a55b:free` or `openrouter/free`).
+3. (Optional) Get a free API key from [OpenRouter.ai](https://openrouter.ai) to enable the Tier-2 AI Semantic Decision Gatekeeper using free models (`openrouter/free`).
 4. Paste the keys inside `.env`:
    ```env
    FIRECRAWL_API_KEY=fc-YOUR_API_KEY_HERE
@@ -270,7 +271,13 @@ The portal filter looks for a configured title phrase and location in the postin
 
 Per employer, `search.portal_max_pages` defaults to 10 SmartRecruiters pages of 100. `search.portal_max_details` defaults to 12 extra detail requests for Greenhouse or SmartRecruiters. A cap or failed response marks that feed incomplete and retains usable rows. If a portal-only run is incomplete with zero usable results, it exits with code 1 and preserves the tracker. A complete zero-match run refreshes it. Use a separate profile for experiments.
 
-Each successfully exported job is recorded in the profile's 45-day freshness history. AI-rejected and failed exports do not mark new URLs as seen. Earlier history is retained. The run log migrates existing v1–v6 files with `N/A` for unknown historical counts.
+Only active jobs from a successful export enter the profile's 45-day freshness history. Jobs awaiting review and rejected jobs stay out of that history. The v9 run log adds a separate `manual_review` count and migrates v1–v8 files with `N/A` for unknown historical values.
+
+### How experience evidence is handled
+
+Heimdall combines experience requirements from copies of the same posting before filtering them. A five-year minimum on one copy also excludes a copy without a description. Different posting IDs stay independent even when the company and title match.
+
+Heimdall looks back 45 days in the current profile's dated posting audits. It records newly observed requirements with a local timestamp and keeps the date of earlier evidence separate. Missing text cannot reset that date. A previously observed minimum can exclude an incomplete result. A new in-range requirement conflicting with a previous exclusion goes to Manual Review. Earlier LinkedIn audits can supply explicit experience exclusions. Historical AI judgments and legacy Naukri redirect data are excluded. Deleting a profile's audits also removes this source of experience history.
 
 ### Tier 1: Configuration File (`config.yaml`) — *No Python Knowledge Needed*
 These are the main fields available in [`config.yaml`](config.yaml) or a private profile:
@@ -337,6 +344,12 @@ For advanced users targeting non-metro cities or proprietary company career port
 
 ## 💳 Scraping Modes & Credit Budgeting
 
+Balanced requests 10 LinkedIn results per role to reduce pagination. Frugal requests 8 and Exhaustive requests 14. LinkedIn searches wait eight seconds between roles by default. If JobSpy reports a rate limit, Heimdall keeps any returned rows and waits at least 60 seconds before the next LinkedIn search. A local `.linkedin_retry_at` timestamp carries the pause across launches. Configure `search.linkedin_delay_seconds` and `search.linkedin_cooldown_seconds` in a profile.
+
+Naukri pages that redirect to a results list or another posting are rejected before extracting the employer, experience or city. An unavailable page can still fall back to the original search excerpt. Confirmed locations in posting headers take priority over guesses from the URL.
+
+The run log and workbook record the AI status, requested route and model name returned by OpenRouter. The posting audit attributes a model only to rows with a decision. An unreported model stays marked `unreported`. If AI fails, Heimdall keeps the rule-based shortlist.
+
 When launching [`run.bat`](run.bat), an interactive menu prompts for intensity:
 
 ```text
@@ -363,7 +376,7 @@ Each search requests up to 10 hits. Only one query per role runs with `exact` (q
 
 ---
 
-## 📊 Understanding the Triple-Tab Excel Tracker
+## 📊 Understanding the Excel Tracker
 
 By default, a successful run writes two workbooks.
 1. **Timestamped Archive**: `leads/Job_Leads_YYYY-MM-DD_HHMMSS.xlsx`
@@ -371,8 +384,8 @@ By default, a successful run writes two workbooks.
 
 A completed search with no matches refreshes the workbook with an empty shortlist. If no source finishes and no eligible leads survive, Heimdall exits with code 1 and preserves the previous workbook. An incomplete `--portals-only` run with no leads has the same safeguard. Usable leads from partial results can still be exported.
 
-### Tab 1: Active Job Leads
-Contains 12 structured, interactive columns:
+### Active Job Leads
+The first 12 columns keep their original positions. The final two columns show the AI decision when available.
 
 | Col # | Column Name | Format / Behavior |
 | :---: | :--- | :--- |
@@ -386,16 +399,23 @@ Contains 12 structured, interactive columns:
 | **H** | `Location / Mode` | Work model (`Hybrid`, `On-site`, `Remote`). |
 | **I** | `Platform` | Source platform (`Naukri`, `LinkedIn`, `Indeed`, etc.). |
 | **J** | `Apply Action` | **Clickable blue button** linking directly to the job post. |
-| **K** | `Application Status` | **Interactive Dropdown**: `Not Applied`, `Applied`, `Referral Requested`, `Screening Call`, `Interviewing`, `Assessment`, `Rejected`, `Offer Received`, `Ignored` (slate-gray), and `Not Accepting Applications` (crimson). Excluded from Tab 2 and preserved across runs! |
+| **K** | `Application Status` | **Interactive Dropdown**: `Not Applied`, `Applied`, `Referral Requested`, `Screening Call`, `Interviewing`, `Assessment`, `Rejected`, `Offer Received`, `Ignored` (slate-gray), and `Not Accepting Applications` (crimson). Ignored and closed jobs stay out of Applied & In Progress. |
 | **L** | `Referral / Notes` | Free-text space for tracking referrals, HR contacts, or follow-ups. Preserved across runs! |
+| **M** | `AI fit / 10` | Reported fit score. A missing score stays blank. |
+| **N** | `AI explanation` | Model explanation when supplied. The posting audit also saves scores and explanations for rejected jobs. |
 
-### Tab 2: Applied & In Progress (Permanent Kanban View)
+### Manual Review
+This optional sheet contains incomplete descriptions and conflicting experience evidence. Missing descriptions, title-only text, access prompts, short excerpts with fewer than eight words and no experience signal, and ellipsis-truncated snippets under 250 characters go here. A substantial description can still qualify without a numeric experience range.
+
+Open the original listing in column J. The reason for review appears in N. Status and notes in K and L sync with the same application history as active leads. Review rows skip AI evaluation and stay out of the active total.
+
+### Applied & In Progress (Permanent Kanban View)
 A dedicated view displaying every job you have marked as `Applied`, `Interviewing`, etc., or added notes to.
 - Never disappears when tomorrow's fresh scrape runs.
 - Includes **Sl. No**, **Company Name**, **Job Title**, **Location**, **Platform**, **View Job link**, **Application Status**, **Notes**, and **Last Updated**.
 - Edits made on this sheet automatically sync back to `applications.json`!
 
-### Tab 3: Run Summary
+### Run Summary
 See the run time, mode, source windows, raw candidates, employer feed failures, Naukri page checks, rejection counts, retained leads by source and Firecrawl credits. For a specific job, look up its URL in the corresponding `posting_audit_*.csv` file.
 
 ---
@@ -452,7 +472,8 @@ Project-Heimdall/
 ├── portals.py                # Employer catalogue registry and four connectors
 ├── search_profiles.py        # Private profiles and settings validation
 ├── ai_gatekeeper.py          # Tier-2 AI Semantic Decision Gatekeeper (OpenRouter free model integration)
-├── excel_generator.py        # 12-column openpyxl builder with dropdowns, dual output, Tab 2 Kanban & Tab 3 audit
+├── experience_history.py     # Per-profile experience evidence and review rules
+├── excel_generator.py        # Active leads, manual review, application tracking and run summary
 ├── main.py                   # CLI orchestrator, credit delta checks & CSV migration logger
 ├── run.bat                   # 1-Click interactive launcher with countdown
 ├── run_scheduled.bat         # Headless unattended runner with 5MB log rotation

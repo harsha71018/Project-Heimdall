@@ -147,6 +147,7 @@ class PortalTests(unittest.TestCase):
             self.assertEqual(stable.read_bytes(), original)
             self.assertFalse((self.folder / "seen_jobs.json").exists())
         partial.loc[0, "title"] = "Junior Data Analyst"
+        partial.loc[0, "description"] = "Build and maintain SQL reports for the finance team."
         with patch("scraper.scrape_jobs", return_value=partial):
             self.run_cli(*args)
         book = openpyxl.load_workbook(stable)
@@ -177,7 +178,8 @@ class PortalTests(unittest.TestCase):
         public = Path("Tracker_Latest.xlsx")
         public.write_bytes(b"public workbook")
         posts = [greenhouse_post(1), greenhouse_post(2)]
-        response = [{"jobs": posts}, {"content": "&lt;p&gt;SQL&lt;/p&gt;"}, {"content": "Excel"}]
+        response = [{"jobs": posts}, {"content": "&lt;p&gt;Build reports from customer data using SQL and Python.&lt;/p&gt;"},
+                    {"content": "Analyze operational data and build monthly reports using Excel."}]
         with patch("portals._get", side_effect=response) as get, patch("scraper.scrape_jobs") as spy, \
              patch("scraper.requests.get") as credits, patch("main.AIGatekeeper") as gate:
             gate.return_value.filter_dataframe.side_effect = lambda frame: frame.iloc[[1]].copy()
@@ -204,7 +206,7 @@ class PortalTests(unittest.TestCase):
             wb.close()
 
     def test_failed_export_does_not_mark_seen(self):
-        with patch("portals._get", side_effect=[{"jobs": [greenhouse_post()]}, {"content": "SQL"}]), \
+        with patch("portals._get", side_effect=[{"jobs": [greenhouse_post()]}, {"content": "Build dashboards for finance teams in SQL and Excel."}]), \
              patch("main.ExcelDashboardGenerator.generate", side_effect=PermissionError), \
              self.assertRaises(PermissionError):
             self.run_cli("--profile", "local", "--portals-only")
@@ -235,7 +237,7 @@ class PortalTests(unittest.TestCase):
         self.settings["skills_filter"] = {"target_skills": ["DAX"]}
         self.write_profile()
         post = dict(greenhouse_post(), title="Data Analyst", location={"name": "Pune"})
-        with patch("portals._get", side_effect=[{"jobs": [post]}, {"content": "SQL and DAX"}]):
+        with patch("portals._get", side_effect=[{"jobs": [post]}, {"content": "Build dashboards for finance teams with SQL and DAX."}]):
             self.run_cli("--profile", "local", "--portals-only", "--location", "Pune", "--role", "Data Analyst")
         wb = openpyxl.load_workbook(self.folder / "Tracker_Latest.xlsx")
         try:

@@ -22,7 +22,7 @@ from run_lock import acquire_run_lock, release_run_lock
 from search_profiles import apply_profile, load_config, validate_config
 from portals import selected_boards
 
-__version__ = "1.5.0"
+__version__ = "1.5.1"
 
 V5_HEADERS = [
     "timestamp", "mode", "credits_used", "fc_candidates", "fc_markdown_hits",
@@ -36,15 +36,23 @@ V6_HEADERS = V5_HEADERS + [
     "portal_queries_attempted", "portal_queries_successful", "portal_errors",
 ]
 
-RUN_LOG_HEADERS = V6_HEADERS + [
+V7_HEADERS = V6_HEADERS + [
     "search_hours", "naukri_hours", "naukri_query_strategy", "fc_queries_attempted",
     "fc_queries_successful", "fc_unique_ids", "fc_detail_attempts", "fc_detail_errors",
     "dropped_location_naukri",
 ]
 
+V8_HEADERS = V7_HEADERS + [
+    "ai_status", "ai_route", "ai_model", "linkedin_rate_limits", "fc_identity_mismatches",
+]
+
+RUN_LOG_HEADERS = V8_HEADERS + ["manual_review"]
+
 # Schemas shipped before the current header list. Existing run_log.csv files MUST
 # stay recognised or the run log silently stops appending for existing users.
 LEGACY_RUN_LOG_HEADERS = [
+    V8_HEADERS,
+    V7_HEADERS,
     V6_HEADERS,
     V5_HEADERS,
     [  # v1 - 7 columns
@@ -272,6 +280,7 @@ def main():
             os.makedirs(os.path.dirname(config["output"]["run_log_file"]), exist_ok=True)
         # Reload persistent state only after acquiring exclusive run ownership.
         scraper.seen_jobs = scraper._load_seen_jobs(max_days=45)
+        scraper.cooldown_file = Path(".linkedin_retry_at")
         # Pre-flight Credit Check
         start_credits = scraper.get_remaining_credits()
         if start_credits is not None:
@@ -284,15 +293,32 @@ def main():
         # 1. Scrape and Enrich Jobs
         enriched_jobs_df = scraper.scrape_all_roles()
 
+        # Missing descriptions must never become verified matches via AI or fail-open.
+        manual_review = enriched_jobs_df.iloc[:0]
+        if "review_reason" in enriched_jobs_df:
+            needs_review = enriched_jobs_df["review_reason"].fillna("").ne("")
+            manual_review = enriched_jobs_df.loc[needs_review].copy()
+            enriched_jobs_df = enriched_jobs_df.loc[~needs_review].copy().reset_index(drop=True)
+            scraper.audit.manual_review(manual_review)
+            if "_source_engine" in enriched_jobs_df:
+                record_retention(enriched_jobs_df, scraper.last_run_stats, before_ai=True)
+
         # Tier-2 AI Semantic Decision Gatekeeper
         ai_cfg = config.get("ai_gatekeeper", {})
+        ai_result = {"ai_status": "no candidates" if enriched_jobs_df.empty else "disabled",
+                     "ai_route": "", "ai_model": ""}
         if not enriched_jobs_df.empty and ai_cfg.get("enabled", True):
             gatekeeper = AIGatekeeper(config)
+            ai_result["ai_status"] = "no key"
             if gatekeeper.is_active:
                 pre_ai_count = len(enriched_jobs_df)
                 before_ai = enriched_jobs_df
                 enriched_jobs_df = gatekeeper.filter_dataframe(before_ai)
-                scraper.audit.after_ai(before_ai, enriched_jobs_df, gatekeeper.last_rejections)
+                scraper.audit.after_ai(before_ai, enriched_jobs_df, gatekeeper.last_rejections, gate=gatekeeper)
+                for key, value in (("ai_status", gatekeeper.last_status), ("ai_route", gatekeeper.last_route),
+                                   ("ai_model", gatekeeper.last_model)):
+                    if isinstance(value, str):
+                        ai_result[key] = value
                 last_dropped = getattr(gatekeeper, "last_dropped_count", None)
                 dropped_ai_count = last_dropped if isinstance(last_dropped, int) else max(0, pre_ai_count - len(enriched_jobs_df))
                 scraper.last_run_stats["dropped_ai_gatekeeper"] = dropped_ai_count
@@ -336,6 +362,7 @@ def main():
         row_data = {
             "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M"),
             "mode": active_mode,
+            **ai_result,
             "credits_used": credits_used,
             "fc_candidates": fc_candidates,
             "fc_markdown_hits": fc_markdown_hits,
@@ -343,6 +370,7 @@ def main():
             "jobspy_candidates": jobspy_candidates,
             "jobspy_retained": jobspy_retained,
             "total_unique_jobs": total_unique,
+            "manual_review": len(manual_review),
             "dropped_stale_naukri": dropped_stale_naukri,
             "dropped_future_naukri": dropped_future_naukri,
             "unparseable_naukri_dates": unparseable_naukri_dates,
@@ -358,7 +386,8 @@ def main():
         for key in ("portal_candidates", "portal_retained", "portal_queries_attempted",
                     "portal_queries_successful", "portal_errors", "fc_queries_attempted",
                     "fc_queries_successful", "fc_unique_ids", "fc_detail_attempts",
-                    "fc_detail_errors", "dropped_location_naukri"):
+                    "fc_detail_errors", "dropped_location_naukri", "linkedin_rate_limits",
+                    "fc_identity_mismatches"):
             row_data[key] = stats.get(key, 0)
 
         log_updated = migrate_and_append_run_log(log_file, row_data)
@@ -388,13 +417,15 @@ def main():
             sys.exit(1)
 
         generated_file = dashboard_gen.generate(enriched_jobs_df, output_path=output_filename,
-                                               run_stats={**stats, **row_data})
+                                               run_stats={**stats, **row_data}, manual_review=manual_review)
         if not enriched_jobs_df.empty:
             scraper.save_seen_jobs(enriched_jobs_df)
 
         print("\n" + "=" * 70)
+        if not manual_review.empty:
+            print(f"[*] Manual Review: {len(manual_review)} postings need a check. See the separate Excel tab.")
         if enriched_jobs_df.empty:
-            print("[*] No jobs matched. Refreshed the tracker with an empty results sheet.")
+            print("[*] No active matches. Refreshed the tracker.")
         else:
             print(f"[+] Total active opportunities: {total_unique}")
         if not args.portals_only:
@@ -402,9 +433,11 @@ def main():
             print(f"    Firecrawl: {row_data['fc_queries_successful']}/{row_data['fc_queries_attempted']} searches successful, "
                   f"{fc_markdown_hits}/{row_data['fc_detail_attempts']} pages read, "
                   f"{stats.get('fc_verification_attempts', 0)} verification checks, "
-                  f"{row_data['fc_detail_errors']} page errors, {row_data['dropped_location_naukri']} city mismatches, "
+                  f"{row_data['fc_detail_errors']} page errors, {row_data['fc_identity_mismatches']} invalid pages, "
+                  f"{row_data['dropped_location_naukri']} city mismatches, "
                   f"{stats.get('dropped_invalid_company', 0)} invalid companies")
-            print(f"    JobSpy: {jobspy_retained} retained from {jobspy_candidates} candidates")
+            print(f"    JobSpy: {jobspy_retained} retained from {jobspy_candidates} candidates, "
+                  f"{row_data['linkedin_rate_limits']} LinkedIn rate limits")
         print(f"    Filtered: {dropped_senior_title} senior, {dropped_experience_ceiling} ceiling, "
               f"{stats.get('dropped_closed_job', 0)} closed, {stats.get('dropped_ai_gatekeeper', 0)} AI-rejected, "
               f"{stats.get('dropped_unlisted_host', 0)} unlisted-host URLs, {dropped_stale_naukri} stale Naukri, "

@@ -2,6 +2,7 @@
 
 import re
 from datetime import timedelta
+from urllib.parse import urlsplit
 
 
 # Both full pages and search excerpts can contain entire recommendation panels.
@@ -150,3 +151,63 @@ def without_display_range(text: str, advertised: str) -> str:
         return text
     split = boundary.start()
     return re.sub(badge, "", text[:split], count=1) + text[split:]
+
+
+class InvalidPostingPage(Exception):
+    """The returned document belongs to another posting or a results page."""
+
+
+def _native_id(url):
+    try:
+        parsed = urlsplit(url)
+        host = (parsed.hostname or "").lower()
+        if parsed.scheme not in ("https", "http") or not (host == "naukri.com" or host.endswith(".naukri.com")):
+            return None
+        match = re.fullmatch(r"/job-listings-(?:[\w-]+-)?(\d{10,14})/?", parsed.path, re.I)
+        return match[1] if match else None
+    except (TypeError, ValueError, AttributeError):
+        return None
+
+
+def validate_detail_page(requested, metadata, markdown):
+    """Check resolved URLs before trusting any title, city or experience on the page."""
+    expected = _native_id(requested)
+    if not expected:
+        raise InvalidPostingPage("Missing expected Naukri posting ID")
+    # sourceURL echoes the request. It cannot establish the identity of the response.
+    for key in ("url", "ogUrl", "og:url", "canonicalURL", "canonicalUrl"):
+        value = metadata.get(key)
+        if not value:
+            continue
+        actual = _native_id(value)
+        if actual is None:
+            raise InvalidPostingPage(f"{key} redirects away from job {expected}")
+        if actual != expected:
+            raise InvalidPostingPage(f"{key} identifies job {actual} instead of {expected}")
+
+    # Some responses omit the final URL or retain the old address after a redirect.
+    # Do not mistake recommendation cards below a genuine job for a results list.
+    header = listing_header(markdown)
+    heading = header_fields(markdown)[0]
+    # A site's generic browser title can say "jobs in" even on a real detail page.
+    page_title = metadata.get("title") or ""
+    label = heading or page_title
+    if (re.search(r"\b(?:jobs in|job vacancies in|search results for)\b", str(label), re.I)
+            or re.search(r"\b[\d,]+\s+[^|\n]{0,100}job vacancies in\b", str(page_title), re.I)):
+        raise InvalidPostingPage("Search results heading instead of a posting")
+    linked_ids = set(re.findall(r"/job-listings-(?:[\w-]+-)?(\d{10,14})(?=[/?#\s)\x22]|$)", header, re.I))
+    if len(linked_ids - {expected}) > 1:
+        raise InvalidPostingPage("Multiple other posting IDs in the page header")
+
+
+def explicit_city(label):
+    """Accept a city label in a structured posting header, never free-form prose."""
+    name = label.split(",", 1)[0].split("(", 1)[0].strip()
+    if (re.fullmatch(r"[A-Za-z][A-Za-z .'-]{1,48}", name)
+            and len(name.split()) <= 4
+            and not re.search(r"\b(?:anywhere|india|remote|hybrid|home|wfh|office|flexible|"
+                              r"locations?|multiple|unspecified|disclosed|preferred|available|"
+                              r"any|across|pan|various|onsite|site|unconfirmed|jobs|unknown|not|"
+                              r"tbd|to be|based|depending|relocate|work)\b", name, re.I)):
+        return name.title()
+    return ""

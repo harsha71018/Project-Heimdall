@@ -369,7 +369,7 @@ class TestJobAutomationHardening(unittest.TestCase):
         self.assertIn("dropped_closed_job", RUN_LOG_HEADERS)
         self.assertIn("dropped_ai_gatekeeper", RUN_LOG_HEADERS)
         self.assertIn("portal_retained", RUN_LOG_HEADERS)
-        self.assertEqual({len(h) for h in LEGACY_RUN_LOG_HEADERS}, {7, 8, 13, 14, 15, 21})
+        self.assertEqual({len(h) for h in LEGACY_RUN_LOG_HEADERS}, {7, 8, 13, 14, 15, 21, 30, 35})
 
     def test_post_ai_engine_counts_reconciled(self):
         """Verify that per-engine retention counts reconcile with post-AI filtered leads."""

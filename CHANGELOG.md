@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.1] - 2026-12-28
+
+### Fixed
+- Reject Naukri redirects, mismatched posting IDs and search pages before reading job requirements. Preserve the original URL and record the rejection.
+- Recognize Mohali and additional Indian cities. Use explicit city labels in posting headers even when the city is absent from the built-in list.
+- Pace LinkedIn queries and honor rate-limit cooldowns across launches while retaining usable partial results.
+
+### Changed
+- Use `openrouter/free` by default. Custom fallback models remain optional.
+- Combine experience requirements for duplicate posting IDs. Reuse timestamped observations from the same profile's previous 45 days of posting audits.
+- Add a Manual Review sheet with working application links, statuses and notes for incomplete or conflicting listings. Keep review rows out of AI requests, active totals and seen history.
+- Record the responding model, route, fit score and explanation where supplied. Include rejection details in the per-posting audit.
+- Limit Balanced to 10 LinkedIn results per role. Frugal and Exhaustive keep their previous targets.
+- Run log v9 adds AI attribution, rate limits, invalid Naukri pages and a separate manual review count. Existing v1–v8 logs migrate automatically.
+
 ## [1.5.0] - 2026-12-27
 
 ### Added

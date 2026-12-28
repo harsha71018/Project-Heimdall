@@ -66,6 +66,10 @@ def validate_config(config):
     location = search.get("location", "Hyderabad")
     if not isinstance(location, str) or not location.strip():
         raise ValueError("search.location must be a non-empty string")
+    for field, default in (("linkedin_delay_seconds", 8), ("linkedin_cooldown_seconds", 60)):
+        value = search.get(field, default)
+        if type(value) is not int or not 1 <= value <= 3600:
+            raise ValueError(f"search.{field} must be an integer from 1 to 3600")
     hours = search.get("hours_old", 24)
     if type(hours) is not int or hours <= 0:
         raise ValueError("search.hours_old must be a positive integer")

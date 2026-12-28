@@ -1,6 +1,6 @@
 """
 AI Decision Gatekeeper (Tier-2 Semantic Validation)
-Evaluates candidate leads using OpenRouter's free tier (e.g. nvidia/nemotron-3-ultra-550b-a55b:free).
+Evaluates candidate leads using OpenRouter's free tier (e.g. openrouter/free).
 Fails open: if no key is set or API is unreachable, it smoothly logs a notice and returns the original DataFrame.
 """
 
@@ -43,18 +43,33 @@ class AIGatekeeper:
         self.enabled = self.ai_cfg.get("enabled", True)
         self.api_key = os.getenv("OPENROUTER_API_KEY", "").strip()
         self.provider = self.ai_cfg.get("provider", "openrouter").lower()
-        self.model = self.ai_cfg.get("model", "nvidia/nemotron-3-ultra-550b-a55b:free")
-        self.fallback_model = self.ai_cfg.get("fallback_model", "openrouter/free")
+        self.model = self.ai_cfg.get("model", "openrouter/free")
+        self.fallback_model = self.ai_cfg.get("fallback_model")
         self.min_fit_score = float(self.ai_cfg.get("min_fit_score", 6.0))
         self.target_titles = config.get("search", {}).get("job_titles", ["Data Analyst", "SQL Developer"])
         self.max_experience_years = config.get("search", {}).get("max_experience_years", 2)
         self.location = config.get("search", {}).get("location", "India")
         self.target_skills = config.get("skills_filter", {}).get("target_skills", [])
+        self._reset_result()
+
+    def _reset_result(self):
         self.last_dropped_count = 0
         self.last_rejections = {}
+        self.last_route = ""
+        self.last_model = ""
+        self.last_status = "skipped"
+        self.evaluated_ids = set()
+        self.last_decisions = {}
 
     @staticmethod
-    def _parse_bool(val: Any, default: bool = True) -> bool:
+    def _model_name(value):
+        # Never copy arbitrary API text into the run CSV or workbook.
+        if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:/-]{0,180}", value):
+            return value
+        return "unreported"
+
+    @staticmethod
+    def _parse_bool(val: Any, default: bool | None = True) -> bool | None:
         """Strictly and safely parses boolean values including string representations."""
         if val is None:
             return default
@@ -71,7 +86,7 @@ class AIGatekeeper:
         return default
 
     @staticmethod
-    def _parse_float(val: Any, default: float = 7.0) -> float:
+    def _parse_float(val: Any, default: float | None = 7.0) -> float | None:
         """Safely parses float scores, gracefully defaulting on non-numeric or non-finite values."""
         if val is None:
             return default
@@ -88,8 +103,7 @@ class AIGatekeeper:
         return bool(self.enabled and self.api_key)
 
     def filter_dataframe(self, df: pd.DataFrame) -> pd.DataFrame:
-        self.last_dropped_count = 0
-        self.last_rejections = {}
+        self._reset_result()
         if df.empty:
             return df
 
@@ -149,8 +163,10 @@ class AIGatekeeper:
         if self.fallback_model and self.fallback_model != self.model:
             models_to_try.append(self.fallback_model)
 
-        raw_response_text = None
+        self.last_status = "failed open"
+        decisions_map = {}
         for current_model in models_to_try:
+            self.last_route = self._model_name(current_model)
             try:
                 payload = {
                     "model": current_model,
@@ -170,34 +186,42 @@ class AIGatekeeper:
                 if res.status_code == 200:
                     data = res.json()
                     choices = data.get("choices", [])
-                    if choices:
-                        raw_response_text = choices[0].get("message", {}).get("content", "")
+                    if not choices:
+                        continue
+                    parsed = parse_json_loose(choices[0].get("message", {}).get("content", ""))
+                    decisions = parsed.get("decisions") if isinstance(parsed, dict) else None
+                    if not isinstance(decisions, list):
+                        continue
+                    for decision in decisions:
+                        if not isinstance(decision, dict):
+                            continue
+                        # Unknown values can fail open, but are not evidence that a row was evaluated.
+                        score = self._parse_float(decision.get("fit_score"), default=None)
+                        if score is None and all(
+                            self._parse_bool(decision.get(k), default=None) is None
+                            for k in ("is_domain_match", "is_fresher_eligible")
+                        ):
+                            continue
+                        raw_id = decision.get("id")
+                        if not re.fullmatch(r"[0-9]{1,12}", str(raw_id)):
+                            continue
+                        key = int(raw_id)
+                        if key in df.index:
+                            decisions_map[key] = decision
+                    if decisions_map:
+                        self.last_model = self._model_name(data.get("model"))
+                        print(f"[+] AI route: {self.last_route} | Response model: {self.last_model}")
                         break
                 else:
                     print(f"   [!] OpenRouter HTTP {res.status_code} for {current_model}: {res.text[:120]}")
             except Exception as e:
                 print(f"   [!] Error querying {current_model}: {e}")
 
-        if not raw_response_text:
-            print("[!] Warning: AI Gatekeeper failed all attempts. Gracefully keeping Tier-1 filtered leads.")
+        if not decisions_map:
+            print("[!] No usable AI decisions. Keeping the rule-based shortlist.")
             return df
 
         try:
-            parsed = parse_json_loose(raw_response_text)
-            if not isinstance(parsed, dict) or not isinstance(parsed.get("decisions"), list):
-                print("[!] Warning: Could not parse AI Gatekeeper JSON response as a valid decisions list. Keeping Tier-1 leads.")
-                return df
-
-            raw_decisions = parsed.get("decisions") or []
-            decisions_map = {}
-            for d in raw_decisions:
-                if isinstance(d, dict) and "id" in d:
-                    try:
-                        dec_id = int(d["id"])
-                        decisions_map[dec_id] = d
-                    except (ValueError, TypeError):
-                        continue
-
             keep_indices = []
             dropped_count = 0
             for idx in df.index:
@@ -211,6 +235,14 @@ class AIGatekeeper:
                 is_domain = self._parse_bool(dec.get("is_domain_match"), default=True)
                 score = self._parse_float(dec.get("fit_score"), default=7.0)
 
+                # Store only reported scores. The fail-open default is never a model score.
+                reported = self._parse_float(dec.get("fit_score"), default=None)
+                reason = dec.get("reason")
+                reason = re.sub(r"[\x00-\x1f\x7f]+", " ", reason).strip()[:500] if isinstance(reason, str) else ""
+                self.last_decisions[idx] = {
+                    "ai_fit_score": reported if reported is not None and 0 <= reported <= 10 else "",
+                    "ai_explanation": reason,
+                }
                 if is_fresher and is_domain and score >= self.min_fit_score:
                     keep_indices.append(idx)
                 else:
@@ -226,8 +258,17 @@ class AIGatekeeper:
 
             self.last_dropped_count = dropped_count
             retained_df = df.loc[keep_indices].copy()
-            print(f"[+] [AI Gatekeeper] Retained {len(retained_df)} verified leads (Dropped {dropped_count} experienced/off-domain leads).")
+            for field in ("ai_fit_score", "ai_explanation"):
+                retained_df[field] = [self.last_decisions.get(idx, {}).get(field, "") for idx in retained_df.index]
+            self.evaluated_ids = set(decisions_map)
+            self.last_status = "evaluated" if len(decisions_map) == len(df) else "partial"
+            print(f"[+] [AI Gatekeeper] Evaluated {len(decisions_map)}/{len(df)} leads. "
+                  f"Retained {len(retained_df)}, rejected {dropped_count}.")
+            if self.last_status == "partial":
+                print("[!] Jobs with no AI decision remain on the shortlist for manual review.")
             return retained_df
         except Exception as e:
+            self._reset_result()
+            self.last_status = "failed open"
             print(f"[!] Warning: Exception during AI decision processing: {e}. Gracefully keeping Tier-1 leads.")
             return df

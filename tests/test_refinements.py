@@ -390,7 +390,7 @@ class TestNaukriDateHandling(unittest.TestCase):
             {
                 "title": "Data Analyst",
                 "company": "Company F",
-                "job_url_direct": f"https://www.naukri.com/job-listings-analyst-5-to-8-years-{fresh_date}123456",
+                "job_url_direct": f"https://www.naukri.com/job-listings-analyst-5-to-8-years-{fresh_date}123458",
                 "job_url": None,
                 "description": "5+ years required."
             }
